@@ -1,0 +1,30 @@
+# Cargo / Rust build artifacts
+/target/
+/dist/
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+**/*.rs.bk
+
+# Benchmark outputs
+/target/criterion/
+
+# IDE & OS metadata
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local runtime state & secrets (never commit!)
+.rudmes/local/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
