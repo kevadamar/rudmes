@@ -1,0 +1,20 @@
+[package]
+name = "rudmes-introspect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rudmes-core.workspace = true
+rudmes-driver.workspace = true
+rudmes-storage.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
