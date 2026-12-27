@@ -1,0 +1,817 @@
+//! Native MySQL & MariaDB driver (`mysql_async` + `rustls`).
+//!
+//! Also supports TiDB and SingleStore (`P1-07`).
+
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use futures_util::TryStreamExt;
+use mysql_async::prelude::Queryable;
+use mysql_async::{Conn, OptsBuilder, Params, Pool, Row, SslOpts, Value as MyVal};
+use rudmes_core::{
+    AppError, ColumnMeta, DialectId, ErrorCode, IntrospectionLevel, ObjectKind, Result, SqlValue,
+    TlsMode, quote_ident,
+};
+use rudmes_driver::{
+    CancelHandle, CatalogIntrospector, ConnectContext, DatabaseDriver, DdlGenerator,
+    DiagnosticsReport, ExplainNode, ExplainProvider, ObjectSummary, QueryBatch, QueryResult,
+    SchemaInfo, SessionHandle, TableDetailInfo, TypeSystem,
+};
+use rudmes_storage::{CachedColumn, CachedForeignKey, CachedIndex};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+use tokio::sync::{Mutex, mpsc};
+
+const STREAM_CHUNK_ROWS: usize = 500;
+
+/// Native MySQL / MariaDB / TiDB / SingleStore driver.
+#[derive(Debug, Default)]
+pub struct MySqlDriver {
+    types: MySqlTypeSystem,
+    introspector: MySqlIntrospector,
+    ddl: MySqlDdlGenerator,
+    explain: MySqlExplainProvider,
+}
+
+impl MySqlDriver {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl DatabaseDriver for MySqlDriver {
+    fn dialect(&self) -> DialectId {
+        DialectId::MySql
+    }
+
+    fn supported_dialects(&self) -> Vec<DialectId> {
+        vec![
+            DialectId::MySql,
+            DialectId::MariaDb,
+            DialectId::TiDb,
+            DialectId::SingleStore,
+        ]
+    }
+
+    async fn connect(&self, ctx: ConnectContext) -> Result<Arc<dyn SessionHandle>> {
+        let mut opts = OptsBuilder::default()
+            .ip_or_hostname(ctx.effective_host.clone())
+            .tcp_port(if ctx.effective_port > 0 {
+                ctx.effective_port
+            } else {
+                3306
+            })
+            .prefer_socket(false)
+            .tcp_nodelay(true);
+
+        if let Some(user) = &ctx.config.username {
+            opts = opts.user(Some(user.clone()));
+        }
+        if let Some(pw) = &ctx.password {
+            opts = opts.pass(Some(pw.expose().to_string()));
+        }
+        if let Some(db) = &ctx.config.database {
+            opts = opts.db_name(Some(db.clone()));
+        }
+
+        let tls_active = match ctx.config.tls_mode {
+            TlsMode::Disable => false,
+            mode => {
+                let mut ssl = SslOpts::default();
+                if let Some(ca_path) = &ctx.config.tls_ca_cert_path {
+                    ssl = ssl.with_root_certs(vec![PathBuf::from(ca_path).into()]);
+                }
+                if mode == TlsMode::VerifyCa {
+                    ssl = ssl.with_danger_skip_domain_validation(true);
+                }
+                opts = opts.ssl_opts(ssl);
+                true
+            }
+        };
+
+        let pool = Pool::new(opts);
+        let conn = pool.get_conn().await.map_err(map_mysql_err)?;
+        let conn_id = conn.id();
+        let alive = Arc::new(AtomicBool::new(true));
+
+        Ok(Arc::new(MySqlSession {
+            dialect: ctx.config.dialect,
+            pool: pool.clone(),
+            conn: Mutex::new(Some(conn)),
+            cancel: Arc::new(MySqlCancelHandle { pool, conn_id }),
+            alive,
+            tls_active,
+        }))
+    }
+
+    fn type_system(&self) -> &dyn TypeSystem {
+        &self.types
+    }
+
+    fn introspector(&self) -> &dyn CatalogIntrospector {
+        &self.introspector
+    }
+
+    fn ddl_generator(&self) -> &dyn DdlGenerator {
+        &self.ddl
+    }
+
+    fn explain_provider(&self) -> &dyn ExplainProvider {
+        &self.explain
+    }
+}
+
+struct MySqlCancelHandle {
+    pool: Pool,
+    conn_id: u32,
+}
+
+#[async_trait]
+impl CancelHandle for MySqlCancelHandle {
+    async fn cancel(&self) -> Result<()> {
+        let mut ctrl = self.pool.get_conn().await.map_err(map_mysql_err)?;
+        ctrl.query_drop(format!("KILL QUERY {}", self.conn_id))
+            .await
+            .map_err(map_mysql_err)
+    }
+}
+
+struct MySqlSession {
+    dialect: DialectId,
+    pool: Pool,
+    conn: Mutex<Option<Conn>>,
+    cancel: Arc<MySqlCancelHandle>,
+    alive: Arc<AtomicBool>,
+    tls_active: bool,
+}
+
+#[async_trait]
+impl SessionHandle for MySqlSession {
+    fn dialect(&self) -> DialectId {
+        self.dialect
+    }
+
+    async fn ping(&self) -> Result<DiagnosticsReport> {
+        let start = Instant::now();
+        let res = self.execute("SELECT VERSION(), DATABASE()", &[]).await?;
+        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let server_version = res
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .map_or_else(|| "MySQL".to_string(), SqlValue::to_display_string);
+        let current_database = res
+            .rows
+            .first()
+            .and_then(|r| r.get(1))
+            .filter(|v| !v.is_null())
+            .map(SqlValue::to_display_string);
+        Ok(DiagnosticsReport {
+            server_version,
+            latency_ms,
+            tls_active: self.tls_active,
+            current_database,
+        })
+    }
+
+    async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<QueryResult> {
+        let start = Instant::now();
+        let mut guard = self.conn.lock().await;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| AppError::new(ErrorCode::Connection, "MySQL session closed"))?;
+
+        // Use the text protocol when no parameters are bound so MySQL accepts
+        // DDL, transaction commands, and `SHOW CREATE ...` (avoiding ERROR 1295).
+        if params.is_empty() {
+            let result = conn.query_iter(sql).await.map_err(map_mysql_err)?;
+            collect_mysql_result(result, start).await
+        } else {
+            let my_params = to_mysql_params(params);
+            let result = conn
+                .exec_iter(sql, my_params)
+                .await
+                .map_err(map_mysql_err)?;
+            collect_mysql_result(result, start).await
+        }
+    }
+
+    async fn execute_stream(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+        tx: mpsc::Sender<Result<QueryBatch>>,
+    ) -> Result<()> {
+        let mut guard = self.conn.lock().await;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| AppError::new(ErrorCode::Connection, "MySQL session closed"))?;
+
+        if params.is_empty() {
+            let result = conn.query_iter(sql).await.map_err(map_mysql_err)?;
+            stream_mysql_result(result, tx).await
+        } else {
+            let my_params = to_mysql_params(params);
+            let result = conn
+                .exec_iter(sql, my_params)
+                .await
+                .map_err(map_mysql_err)?;
+            stream_mysql_result(result, tx).await
+        }
+    }
+
+    async fn begin_transaction(&self) -> Result<()> {
+        let _ = self.execute("START TRANSACTION", &[]).await?;
+        Ok(())
+    }
+
+    async fn commit(&self) -> Result<()> {
+        let _ = self.execute("COMMIT", &[]).await?;
+        Ok(())
+    }
+
+    async fn rollback(&self) -> Result<()> {
+        let _ = self.execute("ROLLBACK", &[]).await?;
+        Ok(())
+    }
+
+    async fn set_read_only(&self, read_only: bool) -> Result<()> {
+        let sql = if read_only {
+            "SET SESSION TRANSACTION READ ONLY"
+        } else {
+            "SET SESSION TRANSACTION READ WRITE"
+        };
+        let _ = self.execute(sql, &[]).await?;
+        Ok(())
+    }
+
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+        self.cancel.clone()
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    async fn close(&self) -> Result<()> {
+        if let Some(conn) = self.conn.lock().await.take() {
+            let _ = conn.disconnect().await;
+        }
+        let _ = self.pool.clone().disconnect().await;
+        self.alive.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn extract_mysql_columns<P: mysql_async::prelude::Protocol>(
+    result: &mysql_async::QueryResult<'_, '_, P>,
+) -> Vec<ColumnMeta> {
+    result
+        .columns_ref()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            ColumnMeta::new(
+                c.name_str().to_string(),
+                format!("{:?}", c.column_type()),
+                true,
+                false,
+                (i + 1) as u32,
+            )
+        })
+        .collect()
+}
+
+async fn collect_mysql_result<P: mysql_async::prelude::Protocol>(
+    mut result: mysql_async::QueryResult<'_, '_, P>,
+    start: Instant,
+) -> Result<QueryResult> {
+    let columns = extract_mysql_columns(&result);
+    let affected = result.affected_rows();
+    let rows: Vec<Row> = result.collect().await.map_err(map_mysql_err)?;
+    let decoded: Vec<Vec<SqlValue>> = rows.into_iter().map(decode_mysql_row).collect();
+    let no_cols = columns.is_empty();
+    Ok(QueryResult {
+        columns,
+        rows: decoded,
+        affected_rows: if no_cols { Some(affected) } else { None },
+        execution_ms: start.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+async fn stream_mysql_result<P: mysql_async::prelude::Protocol + Unpin>(
+    mut result: mysql_async::QueryResult<'_, '_, P>,
+    tx: mpsc::Sender<Result<QueryBatch>>,
+) -> Result<()> {
+    let columns = extract_mysql_columns(&result);
+    if columns.is_empty() {
+        let affected = result.affected_rows();
+        let _ = result.drop_result().await;
+        let _ = tx
+            .send(Ok(QueryBatch {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                affected_rows: Some(affected),
+                done: true,
+            }))
+            .await;
+        return Ok(());
+    }
+    let stream = result.stream::<Row>().await.map_err(map_mysql_err)?;
+    if let Some(stream) = stream {
+        futures_util::pin_mut!(stream);
+        let mut chunk = Vec::with_capacity(STREAM_CHUNK_ROWS);
+        while let Some(row) = stream.try_next().await.map_err(map_mysql_err)? {
+            chunk.push(decode_mysql_row(row));
+            if chunk.len() >= STREAM_CHUNK_ROWS {
+                let batch = QueryBatch {
+                    columns: columns.clone(),
+                    rows: std::mem::take(&mut chunk),
+                    affected_rows: None,
+                    done: false,
+                };
+                if tx.send(Ok(batch)).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = tx
+            .send(Ok(QueryBatch {
+                columns,
+                rows: chunk,
+                affected_rows: None,
+                done: true,
+            }))
+            .await;
+    }
+    Ok(())
+}
+
+fn to_mysql_params(params: &[SqlValue]) -> Params {
+    if params.is_empty() {
+        return Params::Empty;
+    }
+    let vals: Vec<MyVal> = params
+        .iter()
+        .map(|v| match v {
+            SqlValue::Null => MyVal::NULL,
+            SqlValue::Bool(b) => MyVal::Int(i64::from(*b)),
+            SqlValue::I64(n) => MyVal::Int(*n),
+            SqlValue::F64(x) => MyVal::Double(*x),
+            SqlValue::Bytes(b) => MyVal::Bytes(b.clone()),
+            other => MyVal::Bytes(other.to_display_string().into_bytes()),
+        })
+        .collect();
+    Params::Positional(vals)
+}
+
+fn decode_mysql_row(row: Row) -> Vec<SqlValue> {
+    row.unwrap()
+        .into_iter()
+        .map(|val| match val {
+            MyVal::NULL => SqlValue::Null,
+            MyVal::Bytes(b) => match String::from_utf8(b) {
+                Ok(s) => SqlValue::Text(s),
+                Err(e) => SqlValue::Bytes(e.into_bytes()),
+            },
+            MyVal::Int(n) => SqlValue::I64(n),
+            MyVal::UInt(u) => {
+                i64::try_from(u).map_or_else(|_| SqlValue::Decimal(u.to_string()), SqlValue::I64)
+            }
+            MyVal::Float(f) => SqlValue::F64(f64::from(f)),
+            MyVal::Double(d) => SqlValue::F64(d),
+            MyVal::Date(y, m, d, h, min, s, us) => {
+                if h == 0 && min == 0 && s == 0 && us == 0 {
+                    SqlValue::Date(format!("{y:04}-{m:02}-{d:02}"))
+                } else {
+                    SqlValue::Timestamp(format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}"))
+                }
+            }
+            MyVal::Time(neg, d, h, m, s, _us) => {
+                let sign = if neg { "-" } else { "" };
+                let total_h = u64::from(d) * 24 + u64::from(h);
+                SqlValue::Time(format!("{sign}{total_h:02}:{m:02}:{s:02}"))
+            }
+        })
+        .collect()
+}
+
+fn map_mysql_err(e: mysql_async::Error) -> AppError {
+    AppError::new(ErrorCode::Connection, format!("MySQL error: {e}")).with_source(e)
+}
+
+#[derive(Debug, Default)]
+struct MySqlTypeSystem;
+
+impl TypeSystem for MySqlTypeSystem {
+    fn dialect(&self) -> DialectId {
+        DialectId::MySql
+    }
+}
+
+#[derive(Debug, Default)]
+struct MySqlIntrospector;
+
+#[async_trait]
+impl CatalogIntrospector for MySqlIntrospector {
+    async fn list_schemas(&self, session: &dyn SessionHandle) -> Result<Vec<SchemaInfo>> {
+        let res = session
+            .execute(
+                "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
+                 WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+                 ORDER BY SCHEMA_NAME",
+                &[],
+            )
+            .await?;
+        Ok(res
+            .rows
+            .into_iter()
+            .filter_map(|r| {
+                r.first().map(|v| SchemaInfo {
+                    catalog_name: String::new(),
+                    schema_name: v.to_display_string(),
+                })
+            })
+            .collect())
+    }
+
+    async fn list_objects(
+        &self,
+        session: &dyn SessionHandle,
+        schema: &str,
+        _level: IntrospectionLevel,
+    ) -> Result<Vec<ObjectSummary>> {
+        let res = session
+            .execute(
+                "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, TABLE_COMMENT
+                 FROM information_schema.TABLES
+                 WHERE TABLE_SCHEMA = ?
+                 ORDER BY TABLE_TYPE, TABLE_NAME",
+                &[SqlValue::Text(schema.to_string())],
+            )
+            .await?;
+        Ok(res
+            .rows
+            .into_iter()
+            .map(|r| {
+                let kind = match r.get(1).map(SqlValue::to_display_string).as_deref() {
+                    Some("VIEW") => ObjectKind::View,
+                    _ => ObjectKind::Table,
+                };
+                let row_estimate = r.get(2).and_then(|v| match v {
+                    SqlValue::I64(n) => Some(*n),
+                    _ => None,
+                });
+                let comment = r
+                    .get(3)
+                    .filter(|v| !v.is_null())
+                    .map(SqlValue::to_display_string)
+                    .filter(|s| !s.is_empty());
+                ObjectSummary {
+                    catalog_name: String::new(),
+                    schema_name: schema.to_string(),
+                    name: r
+                        .first()
+                        .map(SqlValue::to_display_string)
+                        .unwrap_or_default(),
+                    kind,
+                    row_estimate,
+                    comment,
+                }
+            })
+            .collect())
+    }
+
+    async fn introspect_object(
+        &self,
+        session: &dyn SessionHandle,
+        schema: &str,
+        name: &str,
+        kind: ObjectKind,
+        level: IntrospectionLevel,
+    ) -> Result<TableDetailInfo> {
+        let mut columns = Vec::new();
+        let mut indexes = Vec::new();
+        let mut foreign_keys = Vec::new();
+        let mut ddl_source = None;
+
+        if matches!(kind, ObjectKind::Table | ObjectKind::View)
+            && !matches!(level, IntrospectionLevel::Level1)
+        {
+            let col_res = session
+                .execute(
+                    "SELECT ORDINAL_POSITION, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE,
+                            COLUMN_KEY, COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT
+                     FROM information_schema.COLUMNS
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+                     ORDER BY ORDINAL_POSITION",
+                    &[SqlValue::Text(schema.into()), SqlValue::Text(name.into())],
+                )
+                .await?;
+            for r in col_res.rows {
+                let extra = r
+                    .get(6)
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default();
+                columns.push(CachedColumn {
+                    ordinal: r
+                        .first()
+                        .and_then(|v| match v {
+                            SqlValue::I64(n) => Some(*n as u32),
+                            _ => None,
+                        })
+                        .unwrap_or(0),
+                    name: r
+                        .get(1)
+                        .map(SqlValue::to_display_string)
+                        .unwrap_or_default(),
+                    data_type: r
+                        .get(2)
+                        .map(SqlValue::to_display_string)
+                        .unwrap_or_default(),
+                    nullable: r.get(3).map(SqlValue::to_display_string).as_deref() == Some("YES"),
+                    primary_key: r.get(4).map(SqlValue::to_display_string).as_deref()
+                        == Some("PRI"),
+                    default_expr: r
+                        .get(5)
+                        .filter(|v| !v.is_null())
+                        .map(SqlValue::to_display_string),
+                    is_generated: extra.to_ascii_uppercase().contains("GENERATED"),
+                    comment: r
+                        .get(7)
+                        .filter(|v| !v.is_null())
+                        .map(SqlValue::to_display_string)
+                        .filter(|s| !s.is_empty()),
+                });
+            }
+
+            if kind == ObjectKind::Table {
+                let idx_res = session
+                    .execute(
+                        "SELECT INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ','),
+                                MIN(NON_UNIQUE)
+                         FROM information_schema.STATISTICS
+                         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+                         GROUP BY INDEX_NAME
+                         ORDER BY INDEX_NAME",
+                        &[SqlValue::Text(schema.into()), SqlValue::Text(name.into())],
+                    )
+                    .await?;
+                for r in idx_res.rows {
+                    let iname = r
+                        .first()
+                        .map(SqlValue::to_display_string)
+                        .unwrap_or_default();
+                    let cols = r
+                        .get(1)
+                        .map(SqlValue::to_display_string)
+                        .map(|s| s.split(',').map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let non_unique = r.get(2).and_then(|v| match v {
+                        SqlValue::I64(n) => Some(*n),
+                        _ => None,
+                    });
+                    indexes.push(CachedIndex {
+                        is_primary: iname == "PRIMARY",
+                        is_unique: non_unique == Some(0),
+                        name: iname,
+                        columns: cols,
+                    });
+                }
+
+                let fk_res = session
+                    .execute(
+                        "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA,
+                                REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+                         FROM information_schema.KEY_COLUMN_USAGE
+                         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+                           AND REFERENCED_TABLE_NAME IS NOT NULL
+                         ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
+                        &[SqlValue::Text(schema.into()), SqlValue::Text(name.into())],
+                    )
+                    .await?;
+                for r in fk_res.rows {
+                    foreign_keys.push(CachedForeignKey {
+                        constraint_name: r
+                            .first()
+                            .map(SqlValue::to_display_string)
+                            .unwrap_or_default(),
+                        from_columns: vec![
+                            r.get(1)
+                                .map(SqlValue::to_display_string)
+                                .unwrap_or_default(),
+                        ],
+                        to_schema: r
+                            .get(2)
+                            .map(SqlValue::to_display_string)
+                            .unwrap_or_default(),
+                        to_table: r
+                            .get(3)
+                            .map(SqlValue::to_display_string)
+                            .unwrap_or_default(),
+                        to_columns: vec![
+                            r.get(4)
+                                .map(SqlValue::to_display_string)
+                                .unwrap_or_default(),
+                        ],
+                        on_update: None,
+                        on_delete: None,
+                        is_virtual: false,
+                    });
+                }
+            }
+
+            if matches!(level, IntrospectionLevel::Level3) {
+                let qs = quote_ident(DialectId::MySql, schema);
+                let qt = quote_ident(DialectId::MySql, name);
+                let stmt = if kind == ObjectKind::View {
+                    format!("SHOW CREATE VIEW {qs}.{qt}")
+                } else {
+                    format!("SHOW CREATE TABLE {qs}.{qt}")
+                };
+                if let Ok(res) = session.execute(&stmt, &[]).await {
+                    ddl_source = res
+                        .rows
+                        .first()
+                        .and_then(|r| r.get(1))
+                        .map(SqlValue::to_display_string);
+                }
+            }
+        }
+
+        Ok(TableDetailInfo {
+            summary: ObjectSummary {
+                catalog_name: String::new(),
+                schema_name: schema.to_string(),
+                name: name.to_string(),
+                kind,
+                row_estimate: None,
+                comment: None,
+            },
+            columns,
+            indexes,
+            foreign_keys,
+            ddl_source,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct MySqlDdlGenerator;
+
+impl DdlGenerator for MySqlDdlGenerator {
+    fn dialect(&self) -> DialectId {
+        DialectId::MySql
+    }
+
+    fn generate_create_table(&self, detail: &TableDetailInfo) -> String {
+        if let Some(raw) = &detail.ddl_source
+            && !raw.trim().is_empty()
+        {
+            return format!("{};", raw.trim().trim_end_matches(';'));
+        }
+        let qs = quote_ident(DialectId::MySql, &detail.summary.schema_name);
+        let qt = quote_ident(DialectId::MySql, &detail.summary.name);
+        let mut lines = Vec::new();
+        for c in &detail.columns {
+            let mut line = format!(
+                "    {} {}",
+                quote_ident(DialectId::MySql, &c.name),
+                c.data_type
+            );
+            if !c.nullable {
+                line.push_str(" NOT NULL");
+            }
+            if let Some(def) = &c.default_expr {
+                line.push_str(&format!(" DEFAULT {def}"));
+            }
+            lines.push(line);
+        }
+        let pk_cols: Vec<String> = detail
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| quote_ident(DialectId::MySql, &c.name))
+            .collect();
+        if !pk_cols.is_empty() {
+            lines.push(format!("    PRIMARY KEY ({})", pk_cols.join(", ")));
+        }
+        format!("CREATE TABLE {qs}.{qt} (\n{}\n);", lines.join(",\n"))
+    }
+}
+
+#[derive(Debug, Default)]
+struct MySqlExplainProvider;
+
+#[async_trait]
+impl ExplainProvider for MySqlExplainProvider {
+    async fn explain(
+        &self,
+        session: &dyn SessionHandle,
+        sql: &str,
+        analyze: bool,
+    ) -> Result<ExplainNode> {
+        let stmt = if analyze {
+            format!("EXPLAIN ANALYZE {sql}")
+        } else {
+            format!("EXPLAIN FORMAT=JSON {sql}")
+        };
+        let res = session.execute(&stmt, &[]).await?;
+        let raw = res
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .map(SqlValue::to_display_string)
+            .unwrap_or_default();
+        if !analyze
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(qb) = parsed.get("query_block")
+        {
+            return Ok(parse_mysql_query_block(qb));
+        }
+        Ok(ExplainNode {
+            operator: if analyze { "ANALYZE" } else { "QUERY BLOCK" }.to_string(),
+            relation: None,
+            estimated_cost: None,
+            estimated_rows: None,
+            actual_time_ms: None,
+            actual_rows: None,
+            detail: raw,
+            children: Vec::new(),
+        })
+    }
+}
+
+fn parse_mysql_query_block(qb: &serde_json::Value) -> ExplainNode {
+    let cost = qb
+        .get("cost_info")
+        .and_then(|c| c.get("query_cost"))
+        .and_then(parse_json_num);
+    let mut children = Vec::new();
+    if let Some(table) = qb.get("table") {
+        children.push(parse_mysql_table_node(table));
+    }
+    if let Some(nl) = qb.get("nested_loop").and_then(serde_json::Value::as_array) {
+        for item in nl {
+            if let Some(tbl) = item.get("table") {
+                children.push(parse_mysql_table_node(tbl));
+            }
+        }
+    }
+    ExplainNode {
+        operator: "QUERY BLOCK".to_string(),
+        relation: None,
+        estimated_cost: cost,
+        estimated_rows: None,
+        actual_time_ms: None,
+        actual_rows: None,
+        detail: qb
+            .get("select_id")
+            .map(|id| format!("select_id={id}"))
+            .unwrap_or_default(),
+        children,
+    }
+}
+
+fn parse_mysql_table_node(tbl: &serde_json::Value) -> ExplainNode {
+    let access = tbl
+        .get("access_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("SCAN");
+    let relation = tbl
+        .get("table_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let rows = tbl
+        .get("rows_examined_per_scan")
+        .or_else(|| tbl.get("rows_produced_per_join"))
+        .and_then(parse_json_num);
+    let cost = tbl
+        .get("cost_info")
+        .and_then(|c| c.get("read_cost").or_else(|| c.get("eval_cost")))
+        .and_then(parse_json_num);
+    let key = tbl
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .map(|k| format!("key={k}"))
+        .unwrap_or_default();
+    ExplainNode {
+        operator: access.to_ascii_uppercase(),
+        relation,
+        estimated_cost: cost,
+        estimated_rows: rows,
+        actual_time_ms: None,
+        actual_rows: None,
+        detail: key,
+        children: Vec::new(),
+    }
+}
+
+fn parse_json_num(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+}
