@@ -6,7 +6,10 @@ pub fn identifier_at_offset(sql: &str, byte_offset: usize) -> Option<String> {
     if sql.is_empty() {
         return None;
     }
-    let idx = byte_offset.min(sql.len().saturating_sub(1));
+    let mut idx = byte_offset.min(sql.len().saturating_sub(1));
+    while idx > 0 && !sql.is_char_boundary(idx) {
+        idx -= 1;
+    }
     let is_ident =
         |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '"' | '`' | '[' | ']');
 
@@ -54,5 +57,10 @@ mod tests {
             Some("order_items")
         );
         assert_eq!(identifier_at_offset("   ", 1), None);
+        // Multi-byte UTF-8 comment must never panic at any byte offset.
+        let utf8_sql = "-- ✓ catatan emoji 🚀\nSELECT * FROM users";
+        for offset in 0..=utf8_sql.len() + 2 {
+            let _ = identifier_at_offset(utf8_sql, offset);
+        }
     }
 }

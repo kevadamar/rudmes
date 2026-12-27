@@ -279,7 +279,10 @@ impl Render for SqlNotebookPanel {
                                                 .label("Run")
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
-                                                        let sql = this.cells[idx]
+                                                        let Some(cell) = this.cells.get(idx) else {
+                                                            return;
+                                                        };
+                                                        let sql = cell
                                                             .editor
                                                             .read(cx)
                                                             .value()

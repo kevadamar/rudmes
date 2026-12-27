@@ -116,7 +116,10 @@ pub fn complete_sql(
     catalog: Option<&CatalogStore>,
     ds_id: Option<DataSourceId>,
 ) -> Vec<CompletionItem> {
-    let clamped = cursor_offset.min(sql.len());
+    let mut clamped = cursor_offset.min(sql.len());
+    while clamped > 0 && !sql.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
     let before = &sql[..clamped];
     let prefix = extract_word_prefix(before);
     let prefix_lower = prefix.to_ascii_lowercase();
@@ -474,5 +477,13 @@ mod tests {
                 .iter()
                 .any(|i| i.kind == CompletionKind::JoinCondition && i.label == "o.user_id = u.id")
         );
+    }
+
+    #[test]
+    fn complete_sql_handles_multibyte_utf8_cursor() {
+        let sql = "SELECT 'héllo 🚀', sel";
+        for offset in 0..=sql.len() + 4 {
+            let _ = complete_sql(sql, offset, DialectId::PostgreSql, None, None);
+        }
     }
 }

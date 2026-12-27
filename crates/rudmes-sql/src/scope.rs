@@ -408,7 +408,11 @@ pub(crate) fn strip_quotes(s: &str) -> String {
 
 pub(crate) fn byte_to_line(sql: &str, offset: usize) -> u32 {
     let clamped = offset.min(sql.len());
-    sql[..clamped].bytes().filter(|&b| b == b'\n').count() as u32 + 1
+    sql.as_bytes()[..clamped]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count() as u32
+        + 1
 }
 
 fn is_clause_stopper(tok: &str) -> bool {

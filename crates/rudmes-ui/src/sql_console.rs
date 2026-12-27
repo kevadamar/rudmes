@@ -343,7 +343,11 @@ impl SqlConsolePanel {
         let cursor = ed.cursor();
         let text = ed.value();
         let end = cursor.min(text.len());
-        text[..end].bytes().filter(|&b| b == b'\n').count() as u32 + 1
+        text.as_bytes()[..end]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count() as u32
+            + 1
     }
 
     fn schedule_draft_save(&self, content: String, cx: &mut Context<Self>) {

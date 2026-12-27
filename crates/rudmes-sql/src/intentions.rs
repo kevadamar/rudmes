@@ -180,12 +180,15 @@ pub fn replace_distinct_with_group_by(sql: &str) -> Option<String> {
     let trimmed = sql.trim().trim_end_matches(';');
     let upper = trimmed.to_ascii_uppercase();
     let d_idx = upper.find("SELECT DISTINCT ")?;
-    let f_idx = upper.find(" FROM ")?;
-    let cols = trimmed[d_idx + 16..f_idx].trim();
-    Some(format!(
-        "SELECT {cols}{} GROUP BY {cols};",
-        &trimmed[f_idx..]
-    ))
+    let after_start = d_idx + "SELECT DISTINCT ".len();
+    let after = trimmed.get(after_start..)?;
+    let rel_from = after.to_ascii_uppercase().find(" FROM ")?;
+    let cols = after.get(..rel_from)?.trim();
+    if cols.is_empty() {
+        return None;
+    }
+    let tail = after.get(rel_from..)?;
+    Some(format!("SELECT {cols}{tail} GROUP BY {cols};"))
 }
 
 #[cfg(test)]
@@ -218,6 +221,16 @@ mod tests {
         assert_eq!(
             replace_distinct_with_group_by("SELECT DISTINCT city, country FROM users;").as_deref(),
             Some("SELECT city, country FROM users GROUP BY city, country;")
+        );
+        // Subquery where outer FROM precedes inner SELECT DISTINCT must never panic.
+        assert_eq!(
+            replace_distinct_with_group_by("SELECT * FROM (SELECT DISTINCT id FROM users) sub;")
+                .as_deref(),
+            Some("SELECT id FROM users) sub GROUP BY id;")
+        );
+        assert_eq!(
+            replace_distinct_with_group_by("SELECT * FROM (SELECT DISTINCT  FROM t)"),
+            None
         );
     }
 }

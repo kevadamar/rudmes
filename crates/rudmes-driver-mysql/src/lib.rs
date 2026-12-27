@@ -346,8 +346,8 @@ async fn stream_mysql_result<P: mysql_async::prelude::Protocol + Unpin>(
             .await;
         return Ok(());
     }
-    let stream = result.stream::<Row>().await.map_err(map_mysql_err)?;
-    if let Some(stream) = stream {
+    let mut cancelled = false;
+    if let Some(stream) = result.stream::<Row>().await.map_err(map_mysql_err)? {
         futures_util::pin_mut!(stream);
         let mut chunk = Vec::with_capacity(STREAM_CHUNK_ROWS);
         while let Some(row) = stream.try_next().await.map_err(map_mysql_err)? {
@@ -360,18 +360,33 @@ async fn stream_mysql_result<P: mysql_async::prelude::Protocol + Unpin>(
                     done: false,
                 };
                 if tx.send(Ok(batch)).await.is_err() {
-                    return Ok(());
+                    cancelled = true;
+                    break;
                 }
             }
         }
+        if !cancelled {
+            let _ = tx
+                .send(Ok(QueryBatch {
+                    columns,
+                    rows: chunk,
+                    affected_rows: None,
+                    done: true,
+                }))
+                .await;
+        }
+    } else {
         let _ = tx
             .send(Ok(QueryBatch {
                 columns,
-                rows: chunk,
+                rows: Vec::new(),
                 affected_rows: None,
                 done: true,
             }))
             .await;
+    }
+    if cancelled {
+        let _ = result.drop_result().await;
     }
     Ok(())
 }

@@ -490,7 +490,9 @@ impl Render for ResultsPanel {
                     uniform_list("rudmes-results-rows", row_count, move |range, _, _| {
                         range
                             .map(|r_ix| {
-                                let row = &rows[r_ix];
+                                let Some(row) = rows.get(r_ix) else {
+                                    return div().h(px(22.0)).into_any_element();
+                                };
                                 h_flex()
                                     .id(SharedString::from(format!("res-r-{r_ix}")))
                                     .h(px(22.0))
@@ -514,6 +516,7 @@ impl Render for ResultsPanel {
                                             .text_color(if is_null { muted } else { fg })
                                             .child(cell.clone())
                                     }))
+                                    .into_any_element()
                             })
                             .collect::<Vec<_>>()
                     })

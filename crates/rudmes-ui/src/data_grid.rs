@@ -704,7 +704,9 @@ impl DataGridPanel {
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 range
                     .map(|vis_r| {
-                        let actual_r = this.projected_rows[vis_r];
+                        let Some(&actual_r) = this.projected_rows.get(vis_r) else {
+                            return div().h(px(22.0)).into_any_element();
+                        };
                         let status = this.mutations.row_status(actual_r);
                         let row_tint = match status {
                             RowStatus::Inserted => Some(hsla(0.38, 0.55, 0.45, 0.14)),
