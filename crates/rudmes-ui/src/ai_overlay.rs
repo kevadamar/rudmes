@@ -5,7 +5,8 @@
 //! `rudmes-app`) and enforce schema-only privacy guards.
 
 use gpui::{
-    App, AppContext as _, ParentElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
+    App, AppContext as _, ParentElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
@@ -59,12 +60,16 @@ impl GhostTextState {
 
 /// Callback invoked when the user submits a schema-only prompt from `Cmd+I`.
 pub type AiPromptSubmitCb = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
+/// Callback invoked when the user clicks "Configure AI / Copilot…" from the prompt modal.
+pub type OpenAiSettingsCb = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Opens the opt-in **Inline AI SQL Prompt (`Cmd+I`)** dialog with schema-only privacy notice.
 pub fn open_ai_prompt_dialog(
     schema_ddl_preview: String,
     ai_enabled: bool,
+    provider_summary: String,
     on_submit: AiPromptSubmitCb,
+    on_open_settings: Option<OpenAiSettingsCb>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -78,40 +83,49 @@ pub fn open_ai_prompt_dialog(
         let theme = cx.theme().clone();
         let mode = *mode_state.borrow();
         let cb = on_submit.clone();
+        let open_cfg = on_open_settings.clone();
         let ddl = schema_ddl_preview.clone();
+        let summary = provider_summary.clone();
         let modes = ["Generate", "Explain", "Optimize", "Fix"];
 
         dialog
-            .title("Inline AI SQL Prompt (Cmd+I)")
+            .title("Inline AI SQL Prompt (⌘I)")
+            .width(px(560.0))
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap_2p5()
                     .child(
                         div()
-                            .p_1p5()
+                            .p_2()
                             .rounded_sm()
                             .bg(theme.muted)
+                            .border_1()
+                            .border_color(theme.border)
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(if ai_enabled {
-                                "Privacy Guard: Schema-only mode active (DDL only — zero table rows sent)."
+                                format!(
+                                    "Active: {summary} • Privacy Guard: Schema-only mode (DDL only — zero table rows sent)."
+                                )
                             } else {
-                                "AI is disabled by default (0 MB overhead). Rebuild with `--features ai` or configure BYOK / Copilot in Settings."
+                                "AI & Copilot is disabled by default (0 MB idle overhead). Open Settings → AI & Copilot to enable Ollama, BYOK (OpenAI/Anthropic/Gemini), or GitHub Copilot LSP."
+                                    .to_string()
                             }),
                     )
                     .child(
                         h_flex()
                             .gap_1()
-                            .children(modes.into_iter().map(|m| {
+                            .children(modes.into_iter().enumerate().map(|(ix, m)| {
                                 let ms = mode_state.clone();
                                 let active = m == mode;
-                                Button::new(("ai-mode", m.len()))
+                                Button::new(("ai-mode", ix))
                                     .when(active, |b| b.primary())
                                     .when(!active, |b| b.outline())
                                     .xsmall()
                                     .label(m)
-                                    .on_click(move |_, _, _| {
+                                    .on_click(move |_, window, _| {
                                         *ms.borrow_mut() = m;
+                                        window.refresh();
                                     })
                             })),
                     )
@@ -120,30 +134,53 @@ pub fn open_ai_prompt_dialog(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "DDL context attached: {} chars",
-                                ddl.len()
-                            )),
+                            .child(format!("DDL context attached: {} chars", ddl.len())),
                     )
                     .child(
                         h_flex()
-                            .justify_end()
-                            .gap_1p5()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
                             .child(
-                                Button::new("ai-submit")
-                                    .primary()
+                                Button::new("ai-open-settings")
+                                    .outline()
                                     .xsmall()
-                                    .label("Preview Diff")
-                                    .disabled(!ai_enabled)
-                                    .on_click({
-                                        let prompt_for_btn = prompt_in.clone();
-                                        let mode_for_btn = mode_state.clone();
-                                        move |_, window, cx| {
-                                            let text = prompt_for_btn.read(cx).value().to_string();
-                                            let m = (*mode_for_btn.borrow()).to_string();
-                                            cb(m, text, window, cx);
+                                    .label("AI / Copilot Settings…")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        if let Some(cfg_cb) = &open_cfg {
+                                            cfg_cb(window, cx);
                                         }
                                     }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("ai-cancel")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Cancel")
+                                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                                    )
+                                    .child(
+                                        Button::new("ai-submit")
+                                            .primary()
+                                            .xsmall()
+                                            .label("Run Prompt")
+                                            .disabled(!ai_enabled)
+                                            .on_click({
+                                                let prompt_for_btn = prompt_in.clone();
+                                                let mode_for_btn = mode_state.clone();
+                                                move |_, window, cx| {
+                                                    let text =
+                                                        prompt_for_btn.read(cx).value().to_string();
+                                                    let m = (*mode_for_btn.borrow()).to_string();
+                                                    window.close_dialog(cx);
+                                                    cb(m, text, window, cx);
+                                                }
+                                            }),
+                                    ),
                             ),
                     ),
             )

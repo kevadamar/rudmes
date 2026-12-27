@@ -6,12 +6,13 @@ use crate::actions::{
     AiInlinePrompt, AttachFolder, CancelQuery, ColumnsList, CommitChanges, ExecuteQuery, FormatSql,
     GotoDatabaseObject, ImportDataGrip, NewConnection, NewSqlConsole, OpenCommandPalette, OpenFile,
     OpenHistory, OpenNotebook, OpenSettings, QuickDoc, QuitApp, ReclaimMemory, RefreshCatalog,
-    RollbackChanges, RunScript, SHORTCUT_BOTTOM_DOCK, SHORTCUT_COMMAND_PALETTE,
+    RollbackChanges, RunScript, SHORTCUT_AI_PROMPT, SHORTCUT_BOTTOM_DOCK, SHORTCUT_COMMAND_PALETTE,
     SHORTCUT_GOTO_OBJECT, SHORTCUT_LEFT_DOCK, SHORTCUT_NEW_CONNECTION, SHORTCUT_NEW_CONSOLE,
-    SHORTCUT_RIGHT_DOCK, SHORTCUT_SETTINGS, SHORTCUT_TOGGLE_THEME, ScrollFromEditor,
-    SelectInDatabaseView, ShowExplainPanel, ShowHistoryPanel, ShowOutputPanel, ShowProblemsPanel,
-    ShowResultsPanel, ShowServicesPanel, ToggleBookmark, ToggleBottomDock, ToggleLeftDock,
-    ToggleMemoryHud, ToggleRightDock, ToggleTheme, ToggleTxMode, TryDemoDb, tooltip_with_shortcut,
+    SHORTCUT_RIGHT_DOCK, SHORTCUT_SETTINGS, SHORTCUT_TOGGLE_THEME, SHORTCUT_ZOOM_RESET,
+    ScrollFromEditor, SelectInDatabaseView, ShowExplainPanel, ShowHistoryPanel, ShowOutputPanel,
+    ShowProblemsPanel, ShowResultsPanel, ShowServicesPanel, ToggleBookmark, ToggleBottomDock,
+    ToggleLeftDock, ToggleMemoryHud, ToggleRightDock, ToggleTheme, ToggleTxMode, TryDemoDb, ZoomIn,
+    ZoomOut, ZoomReset, tooltip_with_shortcut,
 };
 use crate::ai_overlay::open_ai_prompt_dialog;
 use crate::changes_panel::DatabaseChangesPanel;
@@ -37,11 +38,16 @@ use crate::results_panel::{ResultTab, ResultsPanel};
 use crate::safety_dialogs::{
     QuitChoice, open_destructive_confirm_dialog, open_quit_confirm_dialog,
 };
-use crate::settings_dialog::open_settings_dialog;
+use crate::settings_dialog::{
+    AiSettingsConfig, AiSettingsSaveRequest, SettingsTab, open_settings_dialog,
+};
 use crate::sql_console::{ConsoleCallbacks, SqlConsolePanel};
 use crate::sql_dialogs::{open_completion_dialog, open_intentions_dialog, open_templates_dialog};
 use crate::sync::identifier_at_offset;
-use crate::theme::{ThemePreset, apply_rudmes_theme, brutal_ink, brutal_shadow, tabular_nums};
+use crate::theme::{
+    ThemePreset, ZOOM_STEP, apply_rudmes_theme, apply_zoom_scale, brutal_ink, brutal_shadow,
+    clamp_zoom, tabular_nums,
+};
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement, Render, SharedString, Styled, Subscription, WeakEntity, Window,
@@ -163,6 +169,8 @@ pub type AiPromptHook = Arc<
         ) + Send
         + Sync,
 >;
+pub type SaveAiSettingsHook =
+    Arc<dyn Fn(AiSettingsSaveRequest) -> Result<AiSettingsConfig, String> + Send + Sync>;
 
 /// Platform/app callbacks injected from `rudmes-app` so `rudmes-ui` stays `unsafe`-free.
 pub struct ShellHooks {
@@ -193,6 +201,8 @@ pub struct ShellHooks {
     pub catalog_store: Option<CatalogStore>,
     pub history_store: Option<HistoryStore>,
     pub ai_prompt: Option<AiPromptHook>,
+    pub save_ai_settings: SaveAiSettingsHook,
+    pub has_ai_api_key: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl std::fmt::Debug for ShellHooks {
@@ -237,6 +247,8 @@ impl Default for ShellHooks {
             catalog_store: None,
             history_store: None,
             ai_prompt: None,
+            save_ai_settings: Arc::new(|req| Ok(req.config)),
+            has_ai_api_key: Arc::new(|| false),
         }
     }
 }
@@ -268,6 +280,8 @@ pub struct WorkspaceShell {
     output_log: SharedOutputLog,
     telemetry: TelemetrySnapshot,
     show_memory_hud: bool,
+    zoom_scale: f32,
+    ai_settings: AiSettingsConfig,
     status_message: SharedString,
     _subscriptions: Vec<Subscription>,
 }
@@ -482,10 +496,11 @@ impl WorkspaceShell {
         });
         let welcome = cx.new(WelcomePanel::new);
         let results = cx.new(|cx| {
-            let weak = weak_shell.clone();
+            let weak_jump = weak_shell.clone();
+            let weak_ref = weak_shell.clone();
             ResultsPanel::new(
                 Some(Rc::new(move |src_tab, line, col, msg, window, cx| {
-                    let weak = weak.clone();
+                    let weak = weak_jump.clone();
                     window.defer(cx, move |window, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             if let Some(tid) = src_tab
@@ -495,6 +510,14 @@ impl WorkspaceShell {
                                     c.jump_to_error(line, col, Some(msg), window, cx)
                                 });
                             }
+                        });
+                    });
+                })),
+                Some(Rc::new(move |tab_id, sql, ds_opt, params, _window, cx| {
+                    let weak = weak_ref.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.refresh_result_tab(tab_id, sql, ds_opt, params, cx);
                         });
                     });
                 })),
@@ -653,6 +676,20 @@ impl WorkspaceShell {
             .as_ref()
             .and_then(|s| s.get_setting::<bool>("show_memory_hud").ok().flatten())
             .unwrap_or(true);
+        let saved_zoom = store
+            .as_ref()
+            .and_then(|s| s.get_setting::<f32>("ui_zoom_scale").ok().flatten())
+            .map(clamp_zoom)
+            .unwrap_or(1.0);
+        let zoom_scale = apply_zoom_scale(saved_zoom, window, cx);
+        let ai_settings = store
+            .as_ref()
+            .and_then(|s| {
+                s.get_setting::<AiSettingsConfig>("ai_settings")
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_default();
 
         let telemetry = TelemetrySnapshot {
             rss_mb: (hooks.read_rss_mb)(),
@@ -720,6 +757,8 @@ impl WorkspaceShell {
             output_log,
             telemetry,
             show_memory_hud,
+            zoom_scale,
+            ai_settings,
             status_message: SharedString::from("Ready"),
             _subscriptions: subscriptions,
         }
@@ -1017,6 +1056,9 @@ impl WorkspaceShell {
                     let w = w.clone();
                     cx.defer(move |cx| {
                         let _ = w.update(cx, |this, cx| {
+                            if !this.ai_settings.enabled || !this.ai_settings.inline_ghost_text {
+                                return;
+                            }
                             let Some(hook) = this.hooks.ai_prompt.clone() else {
                                 return;
                             };
@@ -1542,6 +1584,7 @@ impl WorkspaceShell {
             let weak = cx.weak_entity();
             let tid = tab_id.clone();
             let ds_c = ds.clone();
+            let bound_vals_for_tab = bound_vals.clone();
             let stream_tab_id = Rc::new(std::cell::Cell::new(None::<u64>));
             let streamed_rows = Rc::new(std::cell::Cell::new(0usize));
 
@@ -1575,6 +1618,9 @@ impl WorkspaceShell {
                                 title: outcome.title.clone(),
                                 pinned: false,
                                 sql_preview: outcome.sql.clone(),
+                                data_source: Some(ds_c.clone()),
+                                bound_params: bound_vals_for_tab.clone(),
+                                refreshing: !outcome.is_done,
                                 columns: outcome.columns,
                                 rows: outcome.rows,
                                 affected_rows: outcome.affected_rows,
@@ -1590,6 +1636,10 @@ impl WorkspaceShell {
 
                         if !outcome.is_done {
                             return;
+                        }
+                        if let Some(existing_tab) = stream_tab_id.get() {
+                            this.results
+                                .update(cx, |r, cx| r.set_tab_refreshing(existing_tab, false, cx));
                         }
 
                         let status = if outcome.error.is_none() {
@@ -1637,6 +1687,176 @@ impl WorkspaceShell {
                 cx,
             );
         }
+    }
+
+    fn refresh_result_tab(
+        &mut self,
+        tab_id: u64,
+        sql: String,
+        ds_opt: Option<DataSourceConfig>,
+        params: Vec<SqlValue>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ds) = ds_opt else {
+            self.set_notice("Active result tab has no associated Data Source", cx);
+            return;
+        };
+        let Some(exec_hook) = self.hooks.execute_sql.clone() else {
+            self.set_notice("Query executor hook unavailable", cx);
+            return;
+        };
+        self.results
+            .update(cx, |r, cx| r.set_tab_refreshing(tab_id, true, cx));
+        self.set_notice("Refreshing active result tab…", cx);
+
+        let weak = cx.weak_entity();
+        let ds_c = ds.clone();
+        let first_chunk = Rc::new(std::cell::Cell::new(true));
+        let streamed_rows = Rc::new(std::cell::Cell::new(0usize));
+
+        exec_hook(
+            ds_c.clone(),
+            sql,
+            params,
+            Box::new(move |outcome, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    let chunk_len = outcome.rows.len();
+                    if first_chunk.replace(false) {
+                        streamed_rows.set(chunk_len);
+                        this.results.update(cx, |r, cx| {
+                            r.replace_tab_result(
+                                tab_id,
+                                outcome.columns,
+                                outcome.rows,
+                                outcome.affected_rows,
+                                outcome.exec_ms,
+                                outcome.fetch_ms,
+                                outcome.error.clone(),
+                                outcome.error_location,
+                                outcome.is_done,
+                                cx,
+                            );
+                        });
+                    } else if chunk_len > 0 || outcome.is_done {
+                        streamed_rows.set(streamed_rows.get().saturating_add(chunk_len));
+                        this.results.update(cx, |r, cx| {
+                            r.append_batch_to_tab(
+                                tab_id,
+                                outcome.rows,
+                                outcome.exec_ms,
+                                outcome.fetch_ms,
+                                outcome.affected_rows,
+                                cx,
+                            );
+                            if outcome.is_done {
+                                r.set_tab_refreshing(tab_id, false, cx);
+                            }
+                        });
+                    }
+
+                    if !outcome.is_done {
+                        return;
+                    }
+                    let status = if outcome.error.is_none() {
+                        "ok"
+                    } else {
+                        "error"
+                    };
+                    if let Some(hist) = &this.hooks.history_store {
+                        let _ = hist.record_execution(&rudmes_storage::ExecutionLogRecord {
+                            ds_id: ds_c.id,
+                            ds_name: &ds_c.name,
+                            raw_sql: &outcome.sql,
+                            scrub_literals: ds_c.disable_literal_history,
+                            status,
+                            duration_ms: outcome.exec_ms,
+                            row_count: outcome
+                                .affected_rows
+                                .map(|n| n as i64)
+                                .or(Some(streamed_rows.get() as i64)),
+                            error_message: outcome.error.as_deref(),
+                        });
+                    }
+                    this.history.update(cx, |h, cx| h.reload(cx));
+                    if let Some(err) = outcome.error {
+                        this.push_log(OutputLevel::Error, err.clone());
+                        this.status_message = SharedString::from(err);
+                    } else {
+                        this.set_notice(
+                            format!(
+                                "Refreshed active tab in {:.1} ms ({} rows)",
+                                outcome.exec_ms,
+                                streamed_rows.get()
+                            ),
+                            cx,
+                        );
+                    }
+                    this.refresh_services(cx);
+                    this.refresh_telemetry(cx);
+                });
+            }),
+            cx,
+        );
+    }
+
+    fn adjust_zoom(&mut self, next_scale: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let applied = apply_zoom_scale(next_scale, window, cx);
+        self.zoom_scale = applied;
+        if let Some(store) = &self.store {
+            let _ = store.set_setting("ui_zoom_scale", &applied);
+        }
+        let pct = (applied * 100.0).round() as i32;
+        self.set_notice(format!("Zoom {pct}% (⌘+ / ⌘- / ⌘0)"), cx);
+    }
+
+    fn open_settings_dialog_on(
+        &mut self,
+        initial_tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preset = if cx.theme().mode.is_dark() {
+            ThemePreset::Dark
+        } else {
+            ThemePreset::Light
+        };
+        let has_key = (self.hooks.has_ai_api_key)();
+        let ai_available = self.hooks.ai_prompt.is_some();
+        let initial_ai = self.ai_settings.clone();
+        let weak = cx.weak_entity();
+        open_settings_dialog(
+            preset,
+            initial_tab,
+            initial_ai,
+            has_key,
+            ai_available,
+            Some(Rc::new(move |req, _w, cx| {
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| match (this.hooks.save_ai_settings)(req) {
+                        Ok(saved) => {
+                            let label = if saved.enabled {
+                                format!("AI enabled ({})", saved.backend.label())
+                            } else {
+                                "AI disabled (0 MB idle overhead)".to_string()
+                            };
+                            this.ai_settings = saved;
+                            this.set_notice(format!("Saved AI settings — {label}"), cx);
+                        }
+                        Err(err) => {
+                            this.push_log(
+                                OutputLevel::Error,
+                                format!("Failed saving AI settings: {err}"),
+                            );
+                            this.status_message = SharedString::from(format!("Error: {err}"));
+                            cx.notify();
+                        }
+                    });
+                });
+            })),
+            window,
+            cx,
+        );
     }
 
     fn cancel_ds_query(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
@@ -2476,11 +2696,41 @@ impl WorkspaceShell {
                                 }),
                         )
                         .child(
-                            Button::new("tb-settings")
-                                .ghost()
+                            Button::new("tb-ai")
+                                .outline()
                                 .xsmall()
+                                .border_1()
+                                .border_color(ink)
+                                .icon(Icon::empty().path("icons/bot.svg"))
+                                .label("AI")
+                                .tooltip(tooltip_with_shortcut(
+                                    "AI & Copilot Settings / Prompt",
+                                    SHORTCUT_AI_PROMPT,
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.ai_settings.enabled {
+                                        window.dispatch_action(Box::new(AiInlinePrompt), cx);
+                                    } else {
+                                        this.open_settings_dialog_on(
+                                            SettingsTab::AiCopilot,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("tb-settings")
+                                .outline()
+                                .xsmall()
+                                .border_1()
+                                .border_color(ink)
                                 .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
-                                .tooltip(tooltip_with_shortcut("Settings", SHORTCUT_SETTINGS))
+                                .label("Settings")
+                                .tooltip(tooltip_with_shortcut(
+                                    "Settings (Theme, Zoom, AI & Copilot)",
+                                    SHORTCUT_SETTINGS,
+                                ))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(OpenSettings), cx)
                                 }),
@@ -2606,6 +2856,27 @@ impl WorkspaceShell {
                 h_flex()
                     .items_center()
                     .gap_2()
+                    .when((self.zoom_scale - 1.0).abs() > 0.005, |this| {
+                        let pct = (self.zoom_scale * 100.0).round() as i32;
+                        this.child(
+                            Button::new("sb-zoom-badge")
+                                .outline()
+                                .xsmall()
+                                .bg(surface)
+                                .border_1()
+                                .border_color(ink)
+                                .font_family(mono.clone())
+                                .font_features(tabular_nums())
+                                .label(format!("{pct}%"))
+                                .tooltip(tooltip_with_shortcut(
+                                    "Reset Zoom to 100%",
+                                    SHORTCUT_ZOOM_RESET,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(ZoomReset), cx);
+                                }),
+                        )
+                    })
                     .when(self.telemetry.reduce_motion, |this| {
                         this.child(div().text_xs().text_color(muted).child("Reduce Motion"))
                     })
@@ -2753,6 +3024,17 @@ impl Render for WorkspaceShell {
                     let _ = store.set_setting("theme_mode", &mode_str.to_string());
                 }
                 this.set_notice(format!("Switched to {} theme", if next.is_dark() { "Dark" } else { "Light" }), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
+                let next = this.zoom_scale + ZOOM_STEP;
+                this.adjust_zoom(next, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
+                let next = this.zoom_scale - ZOOM_STEP;
+                this.adjust_zoom(next, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| {
+                this.adjust_zoom(1.0, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleMemoryHud, _, cx| {
                 this.show_memory_hud = !this.show_memory_hud;
@@ -2986,13 +3268,8 @@ impl Render for WorkspaceShell {
                 });
                 this.set_notice("Opened SQL Notebook", cx);
             }))
-            .on_action(cx.listener(|_, _: &OpenSettings, window, cx| {
-                let preset = if cx.theme().mode.is_dark() {
-                    ThemePreset::Dark
-                } else {
-                    ThemePreset::Light
-                };
-                open_settings_dialog(preset, window, cx);
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings_dialog_on(SettingsTab::Appearance, window, cx);
             }))
             .on_action(cx.listener(|this, _: &AiInlinePrompt, window, cx| {
                 let ds_opt = this.default_datasource();
@@ -3008,11 +3285,18 @@ impl Render for WorkspaceShell {
                     })
                     .unwrap_or_default();
                 let ai_hook = this.hooks.ai_prompt.clone();
-                let ai_enabled = ai_hook.is_some();
+                let ai_enabled = ai_hook.is_some() && this.ai_settings.enabled;
+                let provider_summary = format!(
+                    "{} ({})",
+                    this.ai_settings.backend.label(),
+                    this.ai_settings.model
+                );
                 let weak = cx.weak_entity();
+                let weak_cfg = cx.weak_entity();
                 open_ai_prompt_dialog(
                     ddl_preview,
                     ai_enabled,
+                    provider_summary,
                     Rc::new(move |mode, prompt, _, cx| {
                         let Some(hook) = ai_hook.clone() else {
                             return;
@@ -3033,7 +3317,7 @@ impl Render for WorkspaceShell {
                                         Ok(sql) => {
                                             if let Some(con) = this.active_or_last_console() {
                                                 con.update(cx, |c, cx| {
-                                                    c.set_ghost_suggestion(sql, "BYOK", cx);
+                                                    c.set_ghost_suggestion(sql, "AI", cx);
                                                 });
                                                 this.set_notice(
                                                     "AI suggestion ready (Accept Tab / Word ⌘→ / Dismiss)",
@@ -3052,6 +3336,14 @@ impl Render for WorkspaceShell {
                             );
                         });
                     }),
+                    Some(Rc::new(move |window, cx| {
+                        let weak_cfg = weak_cfg.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak_cfg.update(cx, |this, cx| {
+                                this.open_settings_dialog_on(SettingsTab::AiCopilot, window, cx);
+                            });
+                        });
+                    })),
                     window,
                     cx,
                 );

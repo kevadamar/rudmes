@@ -856,13 +856,18 @@ impl Render for SqlConsolePanel {
                     ),
             )
             .child(
-                div()
+                v_flex()
                     .flex_1()
                     .min_h_0()
-                    .w_full()
+                    .size_full()
                     .font_family(theme.mono_font_family.clone())
                     .font_features(tabular_nums())
-                    .child(Editor::new(&self.editor).bordered(false).appearance(false)),
+                    .child(
+                        Editor::new(&self.editor)
+                            .h(gpui::relative(1.0))
+                            .bordered(false)
+                            .appearance(false),
+                    ),
             )
             .when_some(self.ghost.suggestion.clone(), |d, suggestion| {
                 let provider = self.ghost.provider_label;

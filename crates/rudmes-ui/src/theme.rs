@@ -9,6 +9,42 @@
 use gpui::{App, BoxShadow, FontFeatures, Hsla, SharedString, Window, px, rgb};
 use gpui_component::theme::{Theme, ThemeMode};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Supported UI / editor zoom bounds (`75%`–`175%` in `10%` increments).
+pub const ZOOM_MIN: f32 = 0.75;
+pub const ZOOM_MAX: f32 = 1.75;
+pub const ZOOM_STEP: f32 = 0.10;
+
+static ACTIVE_ZOOM_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+/// Clamps a zoom factor to `[ZOOM_MIN, ZOOM_MAX]`.
+#[must_use]
+pub fn clamp_zoom(scale: f32) -> f32 {
+    if !scale.is_finite() {
+        return 1.0;
+    }
+    ((scale * 100.0).round() / 100.0).clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+/// Returns the currently active UI/editor zoom scale (`1.0` = `100%`).
+#[must_use]
+pub fn current_zoom_scale() -> f32 {
+    clamp_zoom(f32::from_bits(ACTIVE_ZOOM_BITS.load(Ordering::Relaxed)))
+}
+
+/// Applies a global zoom factor across the window's rem scale and theme typography.
+pub fn apply_zoom_scale(scale: f32, window: &mut Window, cx: &mut App) -> f32 {
+    let clamped = clamp_zoom(scale);
+    ACTIVE_ZOOM_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    window.set_rem_size(px(16.0 * clamped));
+    Theme::update(cx, |theme| {
+        theme.font_size = px(13.0 * clamped);
+        theme.mono_font_size = px(12.5 * clamped);
+    });
+    window.refresh();
+    clamped
+}
 
 /// Returns OpenType font features enabling tabular numerals (`tnum`) so IDs,
 /// timings, row counts, and memory metrics stay vertically aligned.
@@ -290,14 +326,15 @@ pub fn apply_theme_preset(preset: ThemePreset, window: Option<&mut Window>, cx: 
     let mut selection = accent;
     selection.a = if is_dark { 0.28 } else { 0.45 };
 
+    let zoom = current_zoom_scale();
     Theme::update(cx, |theme| {
         // Keep system UI font & probed monospace font; lock crisp Neobrutalist geometry.
         theme.font_family = SharedString::from(".SystemUIFont");
-        theme.font_size = px(13.0);
+        theme.font_size = px(13.0 * zoom);
         if cfg!(target_os = "macos") {
             theme.mono_font_family = SharedString::from("Menlo");
         }
-        theme.mono_font_size = px(12.5);
+        theme.mono_font_size = px(12.5 * zoom);
         theme.radius = px(4.0);
         theme.radius_lg = px(5.0);
         theme.shadow = false;

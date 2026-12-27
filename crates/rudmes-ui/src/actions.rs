@@ -34,6 +34,9 @@ actions!(
         ToggleBottomDock,
         ToggleRightDock,
         ToggleTheme,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         ToggleMemoryHud,
         ReclaimMemory,
         ShowResultsPanel,
@@ -69,6 +72,9 @@ pub const SHORTCUT_LEFT_DOCK: &str = "⌘1";
 pub const SHORTCUT_BOTTOM_DOCK: &str = "⌘2";
 pub const SHORTCUT_RIGHT_DOCK: &str = "⌘3";
 pub const SHORTCUT_TOGGLE_THEME: &str = "⌘⌥T";
+pub const SHORTCUT_ZOOM_IN: &str = "⌘+";
+pub const SHORTCUT_ZOOM_OUT: &str = "⌘-";
+pub const SHORTCUT_ZOOM_RESET: &str = "⌘0";
 pub const SHORTCUT_QUIT: &str = "⌘Q";
 
 /// Returns the default DataGrip-inspired macOS keybinding preset.
@@ -97,6 +103,11 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-2", ToggleBottomDock, None),
         KeyBinding::new("cmd-3", ToggleRightDock, None),
         KeyBinding::new("cmd-alt-t", ToggleTheme, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd-shift-=", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ZoomReset, None),
         KeyBinding::new("cmd-q", QuitApp, None),
     ]
 }

@@ -11,8 +11,10 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_component::input::{Input, InputState};
 use gpui_component::theme::ActiveTheme as _;
-use gpui_component::{Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
-use rudmes_core::ErrorLocation;
+use gpui_component::{
+    Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
+use rudmes_core::{DataSourceConfig, ErrorLocation, SqlValue};
 use std::rc::Rc;
 
 /// One executed result set tab shown inside [`ResultsPanel`].
@@ -22,6 +24,9 @@ pub struct ResultTab {
     pub title: String,
     pub pinned: bool,
     pub sql_preview: String,
+    pub data_source: Option<DataSourceConfig>,
+    pub bound_params: Vec<SqlValue>,
+    pub refreshing: bool,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
     pub affected_rows: Option<u64>,
@@ -33,6 +38,8 @@ pub struct ResultTab {
 }
 
 pub type JumpToErrorCb = Rc<dyn Fn(Option<String>, u32, u32, String, &mut Window, &mut App)>;
+pub type RefreshResultTabCb =
+    Rc<dyn Fn(u64, String, Option<DataSourceConfig>, Vec<SqlValue>, &mut Window, &mut App)>;
 
 /// Dockable bottom drawer panel displaying streaming result sets cleanly.
 pub struct ResultsPanel {
@@ -42,6 +49,7 @@ pub struct ResultsPanel {
     next_id: u64,
     scroll_handle: UniformListScrollHandle,
     on_jump_error: Option<JumpToErrorCb>,
+    on_refresh_tab: Option<RefreshResultTabCb>,
 }
 
 impl std::fmt::Debug for ResultsPanel {
@@ -55,7 +63,11 @@ impl std::fmt::Debug for ResultsPanel {
 
 impl ResultsPanel {
     #[must_use]
-    pub fn new(on_jump_error: Option<JumpToErrorCb>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        on_jump_error: Option<JumpToErrorCb>,
+        on_refresh_tab: Option<RefreshResultTabCb>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             tabs: Vec::new(),
@@ -63,6 +75,43 @@ impl ResultsPanel {
             next_id: 1,
             scroll_handle: UniformListScrollHandle::new(),
             on_jump_error,
+            on_refresh_tab,
+        }
+    }
+
+    /// Marks an existing result tab as refreshing (or finished).
+    pub fn set_tab_refreshing(&mut self, tab_id: u64, refreshing: bool, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.refreshing = refreshing;
+            cx.notify();
+        }
+    }
+
+    /// Replaces the payload of an existing result tab in-place (preserving pin state & title).
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_tab_result(
+        &mut self,
+        tab_id: u64,
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+        affected_rows: Option<u64>,
+        exec_ms: f64,
+        fetch_ms: f64,
+        error: Option<String>,
+        error_location: Option<ErrorLocation>,
+        done: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.columns = columns;
+            tab.rows = rows;
+            tab.affected_rows = affected_rows;
+            tab.exec_ms = exec_ms;
+            tab.fetch_ms = fetch_ms;
+            tab.error = error;
+            tab.error_location = error_location;
+            tab.refreshing = !done;
+            cx.notify();
         }
     }
 
@@ -276,6 +325,15 @@ impl Render for ResultsPanel {
                 .into_any_element();
         };
 
+        let active_id_for_refresh = active.id;
+        let active_sql_for_refresh = active.sql_preview.clone();
+        let active_ds_for_refresh = active.data_source.clone();
+        let active_params_for_refresh = active.bound_params.clone();
+        let active_refreshing = active.refreshing;
+        let can_refresh =
+            active_ds_for_refresh.is_some() && !active_sql_for_refresh.trim().is_empty();
+        let refresh_cb = self.on_refresh_tab.clone();
+
         let tab_strip = h_flex()
             .w_full()
             .px_2()
@@ -285,6 +343,33 @@ impl Render for ResultsPanel {
             .border_color(ink)
             .bg(theme.tab_bar)
             .items_center()
+            .child(
+                Button::new("res-refresh-active")
+                    .outline()
+                    .xsmall()
+                    .border_1()
+                    .border_color(ink)
+                    .disabled(!can_refresh || active_refreshing)
+                    .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                    .label(if active_refreshing {
+                        "Refreshing…"
+                    } else {
+                        "Refresh"
+                    })
+                    .tooltip("Re-run SQL query for the active result tab")
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &refresh_cb {
+                            cb(
+                                active_id_for_refresh,
+                                active_sql_for_refresh.clone(),
+                                active_ds_for_refresh.clone(),
+                                active_params_for_refresh.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                    }),
+            )
             .children(self.tabs.iter().enumerate().map(|(ix, t)| {
                 let is_active = ix == self.active_ix;
                 let lbl = if t.pinned {

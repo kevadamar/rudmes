@@ -8,7 +8,7 @@ publish.workspace = true
 default-run = "rudmes"
 
 [features]
-default = []
+default = ["ai"]
 # Tier-2 engines stay optional so the default release binary remains `< 45 MiB`.
 tier2-duckdb = ["dep:rudmes-driver-duckdb", "rudmes-driver-duckdb/native-duckdb"]
 tier2-mssql = ["dep:rudmes-driver-mssql"]

@@ -25,11 +25,12 @@ use rudmes_introspect::IntrospectionOrchestrator;
 use rudmes_ssh::{HostKeyChallenge, HostKeyDecision};
 use rudmes_storage::{CatalogStore, DataSourceStore, HistoryStore, StateStore, default_data_dir};
 use rudmes_ui::{
-    ConnectionTestResult, ExplainViewNode, GotoDatabaseObject, NewConnection, NewSqlConsole,
-    OpenCommandPalette, OpenFile, OpenHistory, OpenNotebook, OpenSettings, QueryRunOutcome,
-    QuickDoc, QuitApp, QuitChoice, ReclaimMemory, RefreshCatalog, RefreshResult, ScrollFromEditor,
-    ServiceRow, ShellHooks, TofuChoice, ToggleBottomDock, ToggleLeftDock, ToggleRightDock,
-    ToggleTheme, WorkspaceShell, apply_rudmes_theme, default_key_bindings, open_ssh_tofu_dialog,
+    AiBackendKind, AiInlinePrompt, AiSettingsConfig, ConnectionTestResult, ExplainViewNode,
+    GotoDatabaseObject, NewConnection, NewSqlConsole, OpenCommandPalette, OpenFile, OpenHistory,
+    OpenNotebook, OpenSettings, QueryRunOutcome, QuickDoc, QuitApp, QuitChoice, ReclaimMemory,
+    RefreshCatalog, RefreshResult, ScrollFromEditor, ServiceRow, ShellHooks, TofuChoice,
+    ToggleBottomDock, ToggleLeftDock, ToggleRightDock, ToggleTheme, WorkspaceShell, ZoomIn,
+    ZoomOut, ZoomReset, apply_rudmes_theme, default_key_bindings, open_ssh_tofu_dialog,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -84,6 +85,7 @@ fn build_app_menus() -> Vec<Menu> {
             MenuItem::action("Quick Documentation", QuickDoc),
             MenuItem::action("Refresh Catalog", RefreshCatalog),
             MenuItem::action("Scroll From Editor", ScrollFromEditor),
+            MenuItem::action("AI Inline SQL Prompt…", AiInlinePrompt),
             MenuItem::separator(),
             MenuItem::action("Command Palette…", OpenCommandPalette),
         ]),
@@ -92,57 +94,104 @@ fn build_app_menus() -> Vec<Menu> {
             MenuItem::action("Toggle Bottom Drawer", ToggleBottomDock),
             MenuItem::action("Toggle Right Inspector", ToggleRightDock),
             MenuItem::separator(),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Reset Zoom (100%)", ZoomReset),
+            MenuItem::separator(),
             MenuItem::action("Toggle Light / Dark Theme", ToggleTheme),
             MenuItem::action("Reclaim OS Memory", ReclaimMemory),
         ]),
     ]
 }
 
+const AI_KEYCHAIN_SECRET_ID: &str = "ai_byok_api_key";
+
+/// Builds a concise, distinguishable result-tab title (e.g. `SELECT branch`) so
+/// multiple open Result tabs are immediately recognizable.
+fn extract_result_tab_title(sql: &str) -> String {
+    let tokens: Vec<&str> = sql.split_whitespace().collect();
+    if tokens.is_empty() {
+        return "Result".to_string();
+    }
+    let first_upper = tokens[0].to_ascii_uppercase();
+    if first_upper == "SELECT"
+        && let Some(pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("FROM"))
+        && let Some(tbl) = tokens.get(pos + 1)
+    {
+        let clean = tbl
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '[' | ']' | ';' | '(' | ')'))
+            .rsplit('.')
+            .next()
+            .unwrap_or(tbl);
+        if !clean.is_empty() {
+            return format!("SELECT {clean}");
+        }
+    }
+    let preview: String = tokens.iter().take(4).copied().collect::<Vec<_>>().join(" ");
+    if preview.len() > 28 {
+        let mut cut = 28;
+        while cut > 0 && !preview.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}…", &preview[..cut])
+    } else {
+        preview
+    }
+}
+
 fn build_ai_prompt_hook(
     _catalog: Option<CatalogStore>,
+    _state_store: Option<StateStore>,
+    _secrets: Arc<dyn SecretStore>,
     _bridge: TokioBridge,
 ) -> Option<rudmes_ui::AiPromptHook> {
     #[cfg(feature = "ai")]
     {
-        let mgr = Arc::new(rudmes_ai::CopilotManager::new(
-            rudmes_ai::CopilotConfig::default(),
-        ));
-        let keychain = Arc::new(KeychainStore::new("com.rudmes.desktop"));
         Some(Arc::new(move |ds_id, mode, prompt, done, cx| {
-            let _ = mgr.state();
             let catalog = _catalog.clone();
-            let keychain = keychain.clone();
+            let state_store = _state_store.clone();
+            let secrets = _secrets.clone();
             _bridge.spawn_to_gpui(
                 cx,
                 move |_| async move {
-                    let provider = match std::env::var("RUDMES_AI_PROVIDER")
-                        .unwrap_or_else(|_| "ollama".into())
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
-                        "openai" => rudmes_ai::AiProvider::OpenAi,
-                        "anthropic" => rudmes_ai::AiProvider::Anthropic,
-                        "gemini" => rudmes_ai::AiProvider::Gemini,
-                        _ => rudmes_ai::AiProvider::Ollama,
-                    };
-                    let mut cfg = rudmes_ai::ByokConfig {
-                        provider,
-                        enabled: std::env::var("RUDMES_AI_ENABLED")
-                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                            .unwrap_or(false),
-                        ..Default::default()
-                    };
+                    let mut saved = state_store
+                        .as_ref()
+                        .and_then(|s| {
+                            s.get_setting::<AiSettingsConfig>("ai_settings")
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    // Allow explicit env overrides for headless / CLI testing.
+                    if let Ok(v) = std::env::var("RUDMES_AI_ENABLED") {
+                        saved.enabled = v == "1" || v.eq_ignore_ascii_case("true");
+                    }
+                    if let Ok(p) = std::env::var("RUDMES_AI_PROVIDER") {
+                        saved.backend = match p.to_ascii_lowercase().as_str() {
+                            "openai" => AiBackendKind::OpenAi,
+                            "anthropic" => AiBackendKind::Anthropic,
+                            "gemini" => AiBackendKind::Gemini,
+                            "copilot" => AiBackendKind::CopilotLsp,
+                            _ => AiBackendKind::Ollama,
+                        };
+                    }
                     if let Ok(url) = std::env::var("RUDMES_AI_ENDPOINT")
                         && !url.trim().is_empty()
                     {
-                        cfg.endpoint_url = url;
+                        saved.endpoint_url = url;
                     }
                     if let Ok(model) = std::env::var("RUDMES_AI_MODEL")
                         && !model.trim().is_empty()
                     {
-                        cfg.model = model;
+                        saved.model = model;
                     }
-                    let api_key = keychain.get_secret("ai_byok_api_key").ok().flatten();
+                    if !saved.enabled {
+                        return Err(
+                            "AI assistant is disabled — enable it in Settings → AI & Copilot (⌘,)."
+                                .to_string(),
+                        );
+                    }
+
                     let ddl = catalog
                         .as_ref()
                         .and_then(|cat| {
@@ -160,6 +209,40 @@ fn build_ai_prompt_hook(
                         _ => rudmes_ai::SqlPromptMode::Generate,
                     };
                     let full_prompt = rudmes_ai::build_sql_prompt(sql_mode, &ddl, &prompt);
+
+                    if saved.backend == AiBackendKind::CopilotLsp {
+                        let copilot = rudmes_ai::CopilotManager::new(rudmes_ai::CopilotConfig {
+                            enabled: true,
+                            binary_path: saved.copilot_binary.clone(),
+                            idle_timeout_secs: saved.copilot_idle_mins.saturating_mul(60),
+                            secret_key_id: Some(AI_KEYCHAIN_SECRET_ID.to_string()),
+                        });
+                        let res =
+                            copilot.request_inline_completion("file:///rudmes_console.sql", 0, 0);
+                        copilot.shutdown();
+                        let text = res.map_err(|e| e.to_string())?.ok_or_else(|| {
+                            "Copilot LSP returned no inline completion items".to_string()
+                        })?;
+                        return Ok(text);
+                    }
+
+                    let provider = match saved.backend {
+                        AiBackendKind::OpenAi => rudmes_ai::AiProvider::OpenAi,
+                        AiBackendKind::Anthropic => rudmes_ai::AiProvider::Anthropic,
+                        AiBackendKind::Gemini => rudmes_ai::AiProvider::Gemini,
+                        AiBackendKind::Ollama | AiBackendKind::CopilotLsp => {
+                            rudmes_ai::AiProvider::Ollama
+                        }
+                    };
+                    let cfg = rudmes_ai::ByokConfig {
+                        enabled: true,
+                        provider,
+                        endpoint_url: saved.endpoint_url,
+                        model: saved.model,
+                        secret_key_id: Some(AI_KEYCHAIN_SECRET_ID.to_string()),
+                        allow_row_data: saved.allow_row_data,
+                    };
+                    let api_key = secrets.get_secret(AI_KEYCHAIN_SECRET_ID).ok().flatten();
                     rudmes_ai::complete_byok(&cfg, api_key.as_ref(), &full_prompt)
                         .await
                         .map_err(|e| e.to_string())
@@ -640,12 +723,7 @@ fn main() -> Result<()> {
                 }),
                 execute_sql: Some(Arc::new(move |cfg, sql, params, mut done, cx| {
                     let mgr = mgr_exec.clone();
-                    let raw_title = sql.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
-                    let title = if raw_title.is_empty() {
-                        "Result".to_string()
-                    } else {
-                        raw_title
-                    };
+                    let title = extract_result_tab_title(&sql);
                     let sql_for_task = sql.clone();
                     let title_for_task = title.clone();
                     br_exec.spawn_stream_to_gpui(
@@ -900,7 +978,38 @@ fn main() -> Result<()> {
                 datasource_store: ds_store_for_hooks,
                 catalog_store: cat_store_for_hooks.clone(),
                 history_store: hist_store_for_hooks,
-                ai_prompt: build_ai_prompt_hook(cat_store_for_hooks, bridge_for_hooks.clone()),
+                ai_prompt: build_ai_prompt_hook(
+                    cat_store_for_hooks,
+                    store_for_win.clone(),
+                    secrets_for_hooks.clone(),
+                    bridge_for_hooks.clone(),
+                ),
+                save_ai_settings: {
+                    let st = store_for_win.clone();
+                    let sec = secrets_for_hooks.clone();
+                    Arc::new(move |req| {
+                        if let Some(key_upd) = req.api_key_update {
+                            match key_upd {
+                                Some(secret) => sec
+                                    .set_secret(AI_KEYCHAIN_SECRET_ID, &secret)
+                                    .map_err(|e| e.to_string())?,
+                                None => {
+                                    let _ = sec.delete_secret(AI_KEYCHAIN_SECRET_ID);
+                                }
+                            }
+                        }
+                        if let Some(store) = &st {
+                            store
+                                .set_setting("ai_settings", &req.config)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(req.config)
+                    })
+                },
+                has_ai_api_key: {
+                    let sec = secrets_for_hooks.clone();
+                    Arc::new(move || sec.get_secret(AI_KEYCHAIN_SECRET_ID).ok().flatten().is_some())
+                },
             };
 
             let shell = cx.new(|cx| WorkspaceShell::new(store_for_win, hooks, None, window, cx));

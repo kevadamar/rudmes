@@ -303,6 +303,29 @@ impl CopilotManager {
         })
     }
 
+    /// Sends one `textDocument/inlineCompletion` request for `(uri_str, line, character)`.
+    pub fn request_inline_completion(
+        &self,
+        uri_str: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Option<String>> {
+        self.ensure_started()?;
+        let uri: Uri = uri_str
+            .parse()
+            .map_err(|e| AppError::config(format!("Invalid LSP document URI: {e}")))?;
+        let req_id = {
+            let mut g = self.inner.lock();
+            let id = g.next_id;
+            g.next_id += 1;
+            id
+        };
+        let frame =
+            Self::build_inline_completion_frame(req_id, &uri, Position::new(line, character));
+        let resp = self.send_and_receive(&frame)?;
+        Ok(Self::parse_inline_completion_response(&resp))
+    }
+
     /// Extracts the first completion suggestion from `textDocument/inlineCompletion`.
     #[must_use]
     pub fn parse_inline_completion_response(resp: &serde_json::Value) -> Option<String> {

@@ -36,7 +36,7 @@ pub use actions::{
     RollbackChanges, RunScript, ScrollFromEditor, SelectInDatabaseView, ShowExplainPanel,
     ShowHistoryPanel, ShowOutputPanel, ShowProblemsPanel, ShowResultsPanel, ShowServicesPanel,
     ToggleBookmark, ToggleBottomDock, ToggleLeftDock, ToggleMemoryHud, ToggleRightDock,
-    ToggleTheme, ToggleTxMode, TryDemoDb, default_key_bindings,
+    ToggleTheme, ToggleTxMode, TryDemoDb, ZoomIn, ZoomOut, ZoomReset, default_key_bindings,
 };
 pub use ai_overlay::{GhostTextState, open_ai_prompt_dialog};
 pub use changes_panel::{ChangeKind, DatabaseChangesPanel, StagedDdlChange};
@@ -46,12 +46,16 @@ pub use notebook_panel::{NotebookCellKind, NotebookCellOutput, SqlNotebookPanel}
 pub use panels::{ExplainViewNode, ServiceRow};
 pub use results_panel::ResultTab;
 pub use safety_dialogs::{QuitChoice, TofuChoice, open_ssh_tofu_dialog};
-pub use settings_dialog::open_settings_dialog;
+pub use settings_dialog::{
+    AiBackendKind, AiSettingsConfig, AiSettingsSaveRequest, SettingsTab, open_settings_dialog,
+};
 pub use shell::{
-    AiPromptHook, QueryRunOutcome, RefreshResult, ShellHooks, TelemetrySnapshot, WorkspaceShell,
+    AiPromptHook, QueryRunOutcome, RefreshResult, SaveAiSettingsHook, ShellHooks,
+    TelemetrySnapshot, WorkspaceShell,
 };
 pub use sync::identifier_at_offset;
 pub use theme::{
-    PaletteColors, RudmesPalette, ThemePreset, apply_rudmes_theme, apply_theme_preset, brutal_ink,
-    brutal_shadow, brutal_tint, brutal_yellow, tabular_nums,
+    PaletteColors, RudmesPalette, ThemePreset, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, apply_rudmes_theme,
+    apply_theme_preset, apply_zoom_scale, brutal_ink, brutal_shadow, brutal_tint, brutal_yellow,
+    clamp_zoom, current_zoom_scale, tabular_nums,
 };

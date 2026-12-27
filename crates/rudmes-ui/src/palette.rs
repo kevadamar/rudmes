@@ -1,11 +1,12 @@
 //! Command Palette dialog (`Cmd+Shift+A`) backed by `gpui_component::command`.
 
 use crate::actions::{
-    CancelQuery, ColumnsList, CommitChanges, ExecuteQuery, FormatSql, GotoDatabaseObject,
-    ImportDataGrip, NewConnection, NewSqlConsole, OpenFile, OpenHistory, ReclaimMemory,
-    RollbackChanges, RunScript, ShowExplainPanel, ShowHistoryPanel, ShowOutputPanel,
-    ShowProblemsPanel, ShowResultsPanel, ShowServicesPanel, ToggleBookmark, ToggleBottomDock,
-    ToggleLeftDock, ToggleMemoryHud, ToggleRightDock, ToggleTheme, TryDemoDb,
+    AiInlinePrompt, CancelQuery, ColumnsList, CommitChanges, ExecuteQuery, FormatSql,
+    GotoDatabaseObject, ImportDataGrip, NewConnection, NewSqlConsole, OpenFile, OpenHistory,
+    OpenSettings, ReclaimMemory, RollbackChanges, RunScript, ShowExplainPanel, ShowHistoryPanel,
+    ShowOutputPanel, ShowProblemsPanel, ShowResultsPanel, ShowServicesPanel, ToggleBookmark,
+    ToggleBottomDock, ToggleLeftDock, ToggleMemoryHud, ToggleRightDock, ToggleTheme, TryDemoDb,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui::{
     App, AppContext as _, Context, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
@@ -201,6 +202,43 @@ pub fn open_command_palette(window: &mut Window, cx: &mut App) {
                             .icon(Icon::empty().path("icons/sun.svg"))
                             .keywords(["dark", "light", "appearance"])
                             .action(Box::new(ToggleTheme)),
+                    )
+                    .item(
+                        CommandItem::new()
+                            .label("Zoom In (⌘+)")
+                            .icon(Icon::empty().path("icons/zoom-in.svg"))
+                            .keywords(["zoom", "scale", "larger", "font"])
+                            .action(Box::new(ZoomIn)),
+                    )
+                    .item(
+                        CommandItem::new()
+                            .label("Zoom Out (⌘-)")
+                            .icon(Icon::empty().path("icons/zoom-out.svg"))
+                            .keywords(["zoom", "scale", "smaller", "font"])
+                            .action(Box::new(ZoomOut)),
+                    )
+                    .item(
+                        CommandItem::new()
+                            .label("Reset Zoom to 100% (⌘0)")
+                            .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                            .keywords(["zoom", "reset", "100%"])
+                            .action(Box::new(ZoomReset)),
+                    )
+                    .item(
+                        CommandItem::new()
+                            .label("Settings: Appearance, AI & Copilot (⌘,)")
+                            .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                            .keywords([
+                                "settings", "copilot", "ai", "byok", "ollama", "openai", "theme",
+                            ])
+                            .action(Box::new(OpenSettings)),
+                    )
+                    .item(
+                        CommandItem::new()
+                            .label("AI Inline SQL Prompt (⌘I)")
+                            .icon(Icon::empty().path("icons/bot.svg"))
+                            .keywords(["ai", "copilot", "generate", "explain", "fix", "prompt"])
+                            .action(Box::new(AiInlinePrompt)),
                     )
                     .item(
                         CommandItem::new()
