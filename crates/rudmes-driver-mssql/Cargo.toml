@@ -1,0 +1,20 @@
+[package]
+name = "rudmes-driver-mssql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rudmes-core.workspace = true
+rudmes-driver.workspace = true
+rudmes-storage.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7.20", default-features = false, features = ["compat"] }
+tiberius = { version = "0.13.0", default-features = false, features = ["tds80", "rustls", "chrono", "rust_decimal"] }

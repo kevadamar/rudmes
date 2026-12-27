@@ -1,0 +1,23 @@
+[package]
+name = "rudmes-driver-duckdb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Enable `native-duckdb` to link prebuilt libduckdb (kept optional so default binary stays `< 45 MiB`).
+native-duckdb = ["dep:duckdb"]
+
+[dependencies]
+rudmes-core.workspace = true
+rudmes-driver.workspace = true
+rudmes-storage.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+duckdb = { version = "1.20001.0", features = ["download-lib"], optional = true }
