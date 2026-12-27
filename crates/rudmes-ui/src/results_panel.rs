@@ -3,13 +3,15 @@
 
 use crate::theme::{brutal_ink, brutal_shadow, brutal_tint, tabular_nums};
 use gpui::{
-    App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, Styled, UniformListScrollHandle, Window, div,
+    App, AppContext as _, Axis, Context, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, UniformListScrollHandle, Window, div,
     prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_component::input::{Input, InputState};
+use gpui_component::scroll::{ScrollableMask, Scrollbar};
 use gpui_component::theme::ActiveTheme as _;
 use gpui_component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
@@ -48,6 +50,7 @@ pub struct ResultsPanel {
     active_ix: usize,
     next_id: u64,
     scroll_handle: UniformListScrollHandle,
+    h_scroll_handle: ScrollHandle,
     on_jump_error: Option<JumpToErrorCb>,
     on_refresh_tab: Option<RefreshResultTabCb>,
 }
@@ -74,6 +77,7 @@ impl ResultsPanel {
             active_ix: 0,
             next_id: 1,
             scroll_handle: UniformListScrollHandle::new(),
+            h_scroll_handle: ScrollHandle::new(),
             on_jump_error,
             on_refresh_tab,
         }
@@ -538,6 +542,8 @@ impl Render for ResultsPanel {
         let cols = active.columns;
         let rows = active.rows;
         let row_count = rows.len();
+        let col_width = 150.0_f32;
+        let total_w = (cols.len() as f32 * col_width).max(col_width);
         let border = theme.border;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
@@ -553,10 +559,9 @@ impl Render for ResultsPanel {
             .text_xs()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(fg)
-            .overflow_hidden()
             .children(cols.iter().map(|c| {
                 div()
-                    .w(px(150.0))
+                    .w(px(col_width))
                     .flex_shrink_0()
                     .px_2()
                     .border_r_1()
@@ -569,45 +574,81 @@ impl Render for ResultsPanel {
             .size_full()
             .bg(theme.sidebar)
             .child(tab_strip)
-            .child(header)
             .child(
-                div().flex_1().min_h_0().w_full().child(
-                    uniform_list("rudmes-results-rows", row_count, move |range, _, _| {
-                        range
-                            .map(|r_ix| {
-                                let Some(row) = rows.get(r_ix) else {
-                                    return div().h(px(22.0)).into_any_element();
-                                };
-                                h_flex()
-                                    .id(SharedString::from(format!("res-r-{r_ix}")))
-                                    .h(px(22.0))
-                                    .w_full()
-                                    .border_b_1()
-                                    .border_color(border)
-                                    .when(r_ix % 2 == 1, |s| s.bg(surface_alt))
-                                    .font_family(mono.clone())
-                                    .font_features(tabular_nums())
-                                    .text_xs()
-                                    .overflow_hidden()
-                                    .children(row.iter().map(|cell| {
-                                        let is_null = cell == "NULL";
-                                        div()
-                                            .w(px(150.0))
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .border_r_1()
-                                            .border_color(border)
-                                            .truncate()
-                                            .text_color(if is_null { muted } else { fg })
-                                            .child(cell.clone())
-                                    }))
-                                    .into_any_element()
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .track_scroll(&self.scroll_handle)
-                    .size_full(),
-                ),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("rudmes-results-hscroll")
+                            .size_full()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.h_scroll_handle)
+                            .child(
+                                v_flex()
+                                    .h_full()
+                                    .min_w_full()
+                                    .w(px(total_w))
+                                    .child(header)
+                                    .child(
+                                        div().flex_1().min_h_0().w_full().child(
+                                            uniform_list(
+                                                "rudmes-results-rows",
+                                                row_count,
+                                                move |range, _, _| {
+                                                    range
+                                                        .map(|r_ix| {
+                                                            let Some(row) = rows.get(r_ix) else {
+                                                                return div()
+                                                                    .h(px(22.0))
+                                                                    .into_any_element();
+                                                            };
+                                                            h_flex()
+                                                                .id(SharedString::from(format!(
+                                                                    "res-r-{r_ix}"
+                                                                )))
+                                                                .h(px(22.0))
+                                                                .w_full()
+                                                                .border_b_1()
+                                                                .border_color(border)
+                                                                .when(r_ix % 2 == 1, |s| {
+                                                                    s.bg(surface_alt)
+                                                                })
+                                                                .font_family(mono.clone())
+                                                                .font_features(tabular_nums())
+                                                                .text_xs()
+                                                                .children(row.iter().map(|cell| {
+                                                                    let is_null = cell == "NULL";
+                                                                    div()
+                                                                        .w(px(col_width))
+                                                                        .flex_shrink_0()
+                                                                        .px_2()
+                                                                        .border_r_1()
+                                                                        .border_color(border)
+                                                                        .truncate()
+                                                                        .text_color(if is_null {
+                                                                            muted
+                                                                        } else {
+                                                                            fg
+                                                                        })
+                                                                        .child(cell.clone())
+                                                                }))
+                                                                .into_any_element()
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                },
+                                            )
+                                            .track_scroll(&self.scroll_handle)
+                                            .size_full(),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(ScrollableMask::new(Axis::Horizontal, &self.h_scroll_handle))
+                    .child(Scrollbar::horizontal(&self.h_scroll_handle))
+                    .child(Scrollbar::vertical(&self.scroll_handle)),
             )
             .into_any_element()
     }

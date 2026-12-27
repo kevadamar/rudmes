@@ -18,12 +18,15 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
-use gpui_component::input::{CompletionProvider, Editor, EditorState, InputEvent, Position, Rope};
+use gpui_component::input::{
+    CompletionProvider, Editor, EditorState, Enter as EditorEnter, InputEvent, Position, Rope,
+};
 use gpui_component::theme::ActiveTheme as _;
 use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
 use lsp_types::{
     CompletionContext, CompletionItem as LspCompletionItem, CompletionItemKind, CompletionResponse,
-    InlineCompletionContext, InlineCompletionItem, InlineCompletionResponse,
+    CompletionTextEdit, InlineCompletionContext, InlineCompletionItem, InlineCompletionResponse,
+    Range as LspRange, TextEdit,
 };
 use parking_lot::RwLock;
 use rudmes_core::{DataSourceConfig, DataSourceId, DialectId};
@@ -71,8 +74,29 @@ fn offset_to_line_char(sql: &str, byte_offset: usize) -> (u32, u32) {
     let col = prefix
         .rsplit('\n')
         .next()
-        .map_or(0, |s| s.chars().count() as u32);
+        .map_or(0, |s| s.encode_utf16().count() as u32);
     (line, col)
+}
+
+/// Computes the exact LSP UTF-16 replacement range covering the partial SQL
+/// identifier right before `byte_offset` so accepting a completion replaces
+/// `tr_sales` -> `tr_salesmenu` (never duplicating the typed prefix).
+fn word_replace_range(sql: &str, byte_offset: usize) -> LspRange {
+    let mut end = byte_offset.min(sql.len());
+    while end > 0 && !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &sql[..end];
+    let word_bytes: usize = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .map(char::len_utf8)
+        .sum();
+    let start = end.saturating_sub(word_bytes);
+    let (s_line, s_col) = offset_to_line_char(sql, start);
+    let (e_line, e_col) = offset_to_line_char(sql, end);
+    LspRange::new(Position::new(s_line, s_col), Position::new(e_line, e_col))
 }
 
 impl CompletionProvider for SqlCompletionProvider {
@@ -91,6 +115,7 @@ impl CompletionProvider for SqlCompletionProvider {
             .map_or(DialectId::GenericSql, |d| d.dialect);
         let ds_id = ds_guard.as_ref().map(|d| d.id);
         let items = rudmes_sql::complete_sql(&sql, offset, dialect, self.catalog.as_ref(), ds_id);
+        let replace_range = word_replace_range(&sql, offset);
         let lsp_items: Vec<LspCompletionItem> = items
             .into_iter()
             .take(40)
@@ -111,7 +136,10 @@ impl CompletionProvider for SqlCompletionProvider {
                     label: item.label.clone(),
                     kind: Some(kind),
                     detail: Some(item.detail),
-                    insert_text: Some(item.insert_text),
+                    text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+                        replace_range,
+                        item.insert_text,
+                    ))),
                     sort_text: Some(format!("{sort_rank:04}_{}", item.label)),
                     ..Default::default()
                 }
@@ -647,6 +675,25 @@ impl Render for SqlConsolePanel {
             .key_context("SqlConsole")
             .size_full()
             .bg(theme.background)
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let ks = &event.keystroke;
+                if ks.key == "tab"
+                    && !ks.modifiers.shift
+                    && !ks.modifiers.control
+                    && !ks.modifiers.platform
+                    && !ks.modifiers.alt
+                    && this.editor.read(cx).completion_menu_state().open
+                {
+                    cx.stop_propagation();
+                    window.dispatch_action(
+                        Box::new(EditorEnter {
+                            secondary: false,
+                            shift: false,
+                        }),
+                        cx,
+                    );
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.ghost.suggestion.is_none() {
                     return;
@@ -1060,5 +1107,33 @@ impl Render for SqlConsolePanel {
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_replace_range_replaces_typed_prefix_only() {
+        let sql = "select * from tr_sales";
+        let r = word_replace_range(sql, sql.len());
+        assert_eq!(r.start, Position::new(0, 14));
+        assert_eq!(r.end, Position::new(0, 22));
+
+        let qualified = "SELECT u.em FROM users u";
+        let r_col = word_replace_range(qualified, 11);
+        assert_eq!(r_col.start, Position::new(0, 9));
+        assert_eq!(r_col.end, Position::new(0, 11));
+
+        let after_dot = "SELECT u.";
+        let r_dot = word_replace_range(after_dot, after_dot.len());
+        assert_eq!(r_dot.start, Position::new(0, 9));
+        assert_eq!(r_dot.end, Position::new(0, 9));
+
+        let multi = "SELECT *\nFROM tr_sales";
+        let r_multi = word_replace_range(multi, multi.len());
+        assert_eq!(r_multi.start, Position::new(1, 5));
+        assert_eq!(r_multi.end, Position::new(1, 13));
     }
 }

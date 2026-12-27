@@ -21,3 +21,4 @@ tokio.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
+dirs.workspace = true

@@ -11,14 +11,15 @@ use crate::phase5_dialogs::{open_export_dialog, open_grants_dialog, open_modify_
 use crate::phase6_dialogs::{open_chart_dialog, open_erd_dialog};
 use crate::theme::{brutal_ink, tabular_nums};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, App, AppContext as _, Axis, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, UniformListScrollHandle, Window, div,
     hsla, prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::{ScrollableMask, Scrollbar};
 use gpui_component::theme::ActiveTheme as _;
 use gpui_component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use rudmes_core::{DataSourceConfig, DialectId, SqlValue};
@@ -110,6 +111,7 @@ pub struct DataGridPanel {
     goto_input: Entity<InputState>,
     catalog: Option<CatalogStore>,
     scroll_handle: UniformListScrollHandle,
+    h_scroll_handle: ScrollHandle,
     callbacks: DataGridCallbacks,
     _subs: Vec<Subscription>,
 }
@@ -191,6 +193,7 @@ impl DataGridPanel {
             goto_input,
             catalog,
             scroll_handle: UniformListScrollHandle::new(),
+            h_scroll_handle: ScrollHandle::new(),
             callbacks,
             _subs: subs,
         };
@@ -814,12 +817,38 @@ impl DataGridPanel {
         .track_scroll(&self.scroll_handle)
         .size_full();
 
-        v_flex()
+        let total_w: f32 = 50.0
+            + vis_cols
+                .iter()
+                .map(|&c| self.layout.width_of(c))
+                .sum::<f32>();
+
+        div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(header)
-            .child(div().flex_1().min_h_0().w_full().child(list))
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "rudmes-grid-hscroll-{}",
+                        self.tab_id
+                    )))
+                    .size_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.h_scroll_handle)
+                    .child(
+                        v_flex()
+                            .h_full()
+                            .min_w_full()
+                            .w(px(total_w.max(200.0)))
+                            .child(header)
+                            .child(div().flex_1().min_h_0().w_full().child(list)),
+                    ),
+            )
+            .child(ScrollableMask::new(Axis::Horizontal, &self.h_scroll_handle))
+            .child(Scrollbar::horizontal(&self.h_scroll_handle))
+            .child(Scrollbar::vertical(&self.scroll_handle))
             .into_any_element()
     }
 

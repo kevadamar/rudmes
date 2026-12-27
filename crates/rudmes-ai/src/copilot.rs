@@ -14,6 +14,7 @@ use rudmes_core::{AppError, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -227,22 +228,37 @@ impl CopilotInner {
 
         self.state = CopilotState::Starting;
         let binary = self.config.binary_path.clone();
-        let mut child = Command::new(&binary)
-            .arg("--stdio")
+        let (resolved_bin, augmented_path) = resolve_copilot_binary(&binary);
+        let mut cmd = Command::new(&resolved_bin);
+        cmd.arg("--stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                self.state = CopilotState::Stopped;
+            .stderr(Stdio::null());
+        if !augmented_path.is_empty() {
+            cmd.env("PATH", &augmented_path);
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            self.state = CopilotState::Stopped;
+            if e.kind() == std::io::ErrorKind::NotFound {
                 AppError::new(
                     ErrorCode::Connection,
-                    format!("Failed to start Copilot LSP '{binary}': {e}"),
+                    format!(
+                        "'{binary}' not found — install with: npm install -g @github/copilot-language-server"
+                    ),
                 )
                 .with_remediation(
-                    "Install with `npm i -g @github/copilot-language-server` or configure its full path in Settings → AI & Copilot.",
+                    "Run `npm install -g @github/copilot-language-server` in Terminal or set the full binary path in Settings → AI & Copilot.",
                 )
-            })?;
+            } else {
+                AppError::new(
+                    ErrorCode::Connection,
+                    format!("Failed to start Copilot LSP '{}': {e}", resolved_bin.display()),
+                )
+                .with_remediation(
+                    "Ensure `node` and `@github/copilot-language-server` are installed and executable.",
+                )
+            }
+        })?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
             let _ = child.kill();
@@ -751,6 +767,108 @@ impl CopilotManager {
     }
 }
 
+/// Builds an augmented `PATH` including common Homebrew, npm, Volta, fnm, NVM,
+/// and user-local bin directories so macOS `.app` bundles (which inherit minimal
+/// launchd `PATH`) can resolve both `copilot-language-server` and `node`.
+#[must_use]
+pub fn resolve_copilot_binary(configured: &str) -> (PathBuf, String) {
+    let trimmed = configured.trim();
+    let candidate_dirs = common_cli_bin_dirs();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let augmented_path = candidate_dirs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(sep);
+
+    if trimmed.is_empty() {
+        return (PathBuf::from("copilot-language-server"), augmented_path);
+    }
+
+    // Expand leading `~/` if user typed a home-relative path.
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    if expanded.is_absolute() || trimmed.contains(std::path::MAIN_SEPARATOR) {
+        return (expanded, augmented_path);
+    }
+
+    for dir in &candidate_dirs {
+        let full = dir.join(trimmed);
+        if is_executable_file(&full) {
+            return (full, augmented_path);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["cmd", "exe", "bat"] {
+                let with_ext = dir.join(format!("{trimmed}.{ext}"));
+                if is_executable_file(&with_ext) {
+                    return (with_ext, augmented_path);
+                }
+            }
+        }
+    }
+
+    (expanded, augmented_path)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn common_cli_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs_out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs_out.contains(&p) {
+            dirs_out.push(p);
+        }
+    };
+
+    if let Some(existing) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&existing) {
+            push_unique(p);
+        }
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        push_unique(home.join(".local/bin"));
+        push_unique(home.join(".npm-global/bin"));
+        push_unique(home.join(".volta/bin"));
+        push_unique(home.join(".fnm/current/bin"));
+        push_unique(home.join(".pnpm"));
+        push_unique(home.join("Library/pnpm"));
+        // Include installed nvm Node versions (newest lexicographically first).
+        let nvm_versions = home.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+            let mut bins: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            bins.sort();
+            bins.reverse();
+            for b in bins {
+                push_unique(b);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        push_unique(PathBuf::from("/opt/homebrew/bin"));
+        push_unique(PathBuf::from("/usr/local/bin"));
+        push_unique(PathBuf::from("/usr/bin"));
+        push_unique(PathBuf::from("/bin"));
+    }
+
+    dirs_out
+}
+
 /// Removes an already-typed line prefix when Copilot returns full-line `insertText`
 /// so inserting at `cursor..cursor` never duplicates what the user already typed.
 #[must_use]
@@ -898,5 +1016,8 @@ mod tests {
             strip_line_prefix_overlap("SELECT * FROM ", 0, 14, "branch WHERE active = 1;"),
             "branch WHERE active = 1;"
         );
+
+        let (_bin, path) = resolve_copilot_binary("copilot-language-server");
+        assert!(!path.is_empty());
     }
 }

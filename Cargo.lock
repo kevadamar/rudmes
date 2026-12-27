@@ -7561,6 +7561,7 @@ dependencies = [
 name = "rudmes-ai"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "lsp-types",
  "parking_lot 0.13.0",
  "reqwest 0.13.5",
