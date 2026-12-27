@@ -464,11 +464,16 @@ impl ColumnChunk {
         match self {
             Self::Int { values, .. } => values.get(idx).map(|&v| v as f64),
             Self::Float { values, .. } => values.get(idx).copied().filter(|x| x.is_finite()),
-            Self::Text { arena, .. } => arena
-                .get_str(idx)
-                .parse::<f64>()
-                .ok()
-                .filter(|x| x.is_finite()),
+            Self::Text { arena, .. } => {
+                let s = arena.get_str(idx);
+                let leading_zero = s.len() > 1 && s.starts_with('0') && !s.starts_with("0.");
+                let leading_neg_zero = s.len() > 2 && s.starts_with("-0") && !s.starts_with("-0.");
+                if s.starts_with('+') || leading_zero || leading_neg_zero {
+                    None
+                } else {
+                    s.parse::<f64>().ok().filter(|x| x.is_finite())
+                }
+            }
             _ => None,
         }
     }

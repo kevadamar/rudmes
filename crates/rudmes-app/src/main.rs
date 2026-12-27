@@ -108,9 +108,14 @@ fn build_app_menus() -> Vec<Menu> {
 const AI_KEYCHAIN_SECRET_ID: &str = "ai_byok_api_key";
 
 /// Builds a concise, distinguishable result-tab title (e.g. `SELECT branch`) so
-/// multiple open Result tabs are immediately recognizable.
+/// multiple open Result tabs are immediately recognizable, ignoring leading `--` comments.
 fn extract_result_tab_title(sql: &str) -> String {
-    let tokens: Vec<&str> = sql.split_whitespace().collect();
+    let stripped: String = sql
+        .lines()
+        .map(|line| line.split("--").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tokens: Vec<&str> = stripped.split_whitespace().collect();
     if tokens.is_empty() {
         return "Result".to_string();
     }
@@ -120,10 +125,11 @@ fn extract_result_tab_title(sql: &str) -> String {
         && let Some(tbl) = tokens.get(pos + 1)
     {
         let clean = tbl
-            .trim_matches(|c: char| matches!(c, '`' | '"' | '[' | ']' | ';' | '(' | ')'))
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '[' | ']' | ';' | '(' | ')' | ','))
             .rsplit('.')
             .next()
-            .unwrap_or(tbl);
+            .unwrap_or(tbl)
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '[' | ']'));
         if !clean.is_empty() {
             return format!("SELECT {clean}");
         }

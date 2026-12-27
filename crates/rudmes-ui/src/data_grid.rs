@@ -625,6 +625,7 @@ impl DataGridPanel {
         let theme = cx.theme().clone();
         let mono = theme.mono_font_family.clone();
         let vis_cols = self.layout.visible_columns();
+        let col_count = vis_cols.len();
         let row_count = self.projected_rows.len();
         let pinned = self.layout.pinned_count();
 
@@ -664,14 +665,18 @@ impl DataGridPanel {
                 let is_pinned = pos < pinned;
                 div()
                     .id(SharedString::from(format!("gh-{pos}")))
-                    .w(px(w))
+                    .min_w(px(w))
+                    .flex_basis(px(w))
+                    .flex_grow(w)
                     .flex_shrink_0()
+                    .overflow_hidden()
                     .px_2()
-                    .border_r_1()
-                    .border_color(if pos + 1 == pinned {
-                        theme.accent
-                    } else {
-                        theme.border
+                    .when(pos + 1 < col_count || pos + 1 == pinned, |d| {
+                        d.border_r_1().border_color(if pos + 1 == pinned {
+                            theme.accent
+                        } else {
+                            theme.border
+                        })
                     })
                     .cursor_pointer()
                     .truncate()
@@ -773,12 +778,16 @@ impl DataGridPanel {
 
                                 div()
                                     .id(SharedString::from(format!("gc-{vis_r}-{pos}")))
-                                    .w(px(w))
+                                    .min_w(px(w))
+                                    .flex_basis(px(w))
+                                    .flex_grow(w)
                                     .flex_shrink_0()
+                                    .overflow_hidden()
                                     .h_full()
                                     .px_2()
-                                    .border_r_1()
-                                    .border_color(border)
+                                    .when(pos + 1 < col_count, |d| {
+                                        d.border_r_1().border_color(border)
+                                    })
                                     .truncate()
                                     .cursor_pointer()
                                     .when_some(heat_bg, |d, hb| d.bg(hb))
@@ -840,8 +849,8 @@ impl DataGridPanel {
                     .child(
                         v_flex()
                             .h_full()
-                            .min_w_full()
-                            .w(px(total_w.max(200.0)))
+                            .w_full()
+                            .min_w(px(total_w.max(200.0)))
                             .child(header)
                             .child(div().flex_1().min_h_0().w_full().child(list)),
                     ),

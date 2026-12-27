@@ -1,6 +1,7 @@
 //! Bottom-drawer Query Results panel (`P2-09`) supporting multiple result tabs,
 //! Pin/Rename tab, separate exec/fetch timings, affected rows, and error-to-line jump.
 
+use crate::phase5_dialogs::open_export_dialog;
 use crate::theme::{brutal_ink, brutal_shadow, brutal_tint, tabular_nums};
 use gpui::{
     App, AppContext as _, Axis, Context, EventEmitter, FocusHandle, Focusable,
@@ -16,8 +17,10 @@ use gpui_component::theme::ActiveTheme as _;
 use gpui_component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
-use rudmes_core::{DataSourceConfig, ErrorLocation, SqlValue};
+use rudmes_core::{ColumnMeta, DataSourceConfig, DialectId, ErrorLocation, SqlValue};
+use rudmes_grid::ChunkedColumnStore;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// One executed result set tab shown inside [`ResultsPanel`].
 #[derive(Debug, Clone)]
@@ -336,6 +339,8 @@ impl Render for ResultsPanel {
         let active_refreshing = active.refreshing;
         let can_refresh =
             active_ds_for_refresh.is_some() && !active_sql_for_refresh.trim().is_empty();
+        let can_export = active.error.is_none() && !active.columns.is_empty();
+        let tab_for_export = active.clone();
         let refresh_cb = self.on_refresh_tab.clone();
 
         let tab_strip = h_flex()
@@ -372,6 +377,31 @@ impl Render for ResultsPanel {
                                 cx,
                             );
                         }
+                    }),
+            )
+            .child(
+                Button::new("res-export-active")
+                    .outline()
+                    .xsmall()
+                    .border_1()
+                    .border_color(ink)
+                    .disabled(!can_export)
+                    .icon(Icon::empty().path("icons/file-text.svg"))
+                    .label("Export")
+                    .tooltip(
+                        "Export or Copy Result Set (CSV, SQL INSERT, Multi-Row INSERT, JSON, Excel .xlsx, Markdown…)",
+                    )
+                    .on_click(move |_, window, cx| {
+                        let store = Arc::new(result_tab_to_store(&tab_for_export));
+                        let table = infer_table_name_from_sql(
+                            &tab_for_export.sql_preview,
+                            &tab_for_export.title,
+                        );
+                        let dialect = tab_for_export
+                            .data_source
+                            .as_ref()
+                            .map_or(DialectId::PostgreSql, |ds| ds.dialect);
+                        open_export_dialog(store, table, dialect, window, cx);
                     }),
             )
             .children(self.tabs.iter().enumerate().map(|(ix, t)| {
@@ -541,9 +571,11 @@ impl Render for ResultsPanel {
 
         let cols = active.columns;
         let rows = active.rows;
+        let col_count = cols.len();
         let row_count = rows.len();
-        let col_width = 150.0_f32;
-        let total_w = (cols.len() as f32 * col_width).max(col_width);
+        let col_widths = compute_result_col_widths(&cols, &rows);
+        let total_w: f32 = col_widths.iter().sum::<f32>().max(120.0);
+        let col_widths_rows = col_widths.clone();
         let border = theme.border;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
@@ -559,16 +591,44 @@ impl Render for ResultsPanel {
             .text_xs()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(fg)
-            .children(cols.iter().map(|c| {
+            .children(cols.iter().enumerate().map(|(c_ix, c)| {
+                let cw = col_widths.get(c_ix).copied().unwrap_or(140.0);
                 div()
-                    .w(px(col_width))
+                    .min_w(px(cw))
+                    .flex_basis(px(cw))
+                    .flex_grow(cw)
                     .flex_shrink_0()
+                    .overflow_hidden()
                     .px_2()
-                    .border_r_1()
-                    .border_color(border)
+                    .when(c_ix + 1 < col_count, |d| {
+                        d.border_r_1().border_color(border)
+                    })
                     .truncate()
                     .child(c.clone())
             }));
+
+        let list = uniform_list("rudmes-results-rows", row_count, move |range, _, _| {
+            range
+                .map(|r_ix| {
+                    let Some(row) = rows.get(r_ix) else {
+                        return div().h(px(22.0)).into_any_element();
+                    };
+                    render_result_row(
+                        r_ix,
+                        row,
+                        col_count,
+                        &col_widths_rows,
+                        &mono,
+                        border,
+                        fg,
+                        muted,
+                        surface_alt,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .track_scroll(&self.scroll_handle)
+        .size_full();
 
         v_flex()
             .size_full()
@@ -589,61 +649,10 @@ impl Render for ResultsPanel {
                             .child(
                                 v_flex()
                                     .h_full()
-                                    .min_w_full()
-                                    .w(px(total_w))
+                                    .w_full()
+                                    .min_w(px(total_w))
                                     .child(header)
-                                    .child(
-                                        div().flex_1().min_h_0().w_full().child(
-                                            uniform_list(
-                                                "rudmes-results-rows",
-                                                row_count,
-                                                move |range, _, _| {
-                                                    range
-                                                        .map(|r_ix| {
-                                                            let Some(row) = rows.get(r_ix) else {
-                                                                return div()
-                                                                    .h(px(22.0))
-                                                                    .into_any_element();
-                                                            };
-                                                            h_flex()
-                                                                .id(SharedString::from(format!(
-                                                                    "res-r-{r_ix}"
-                                                                )))
-                                                                .h(px(22.0))
-                                                                .w_full()
-                                                                .border_b_1()
-                                                                .border_color(border)
-                                                                .when(r_ix % 2 == 1, |s| {
-                                                                    s.bg(surface_alt)
-                                                                })
-                                                                .font_family(mono.clone())
-                                                                .font_features(tabular_nums())
-                                                                .text_xs()
-                                                                .children(row.iter().map(|cell| {
-                                                                    let is_null = cell == "NULL";
-                                                                    div()
-                                                                        .w(px(col_width))
-                                                                        .flex_shrink_0()
-                                                                        .px_2()
-                                                                        .border_r_1()
-                                                                        .border_color(border)
-                                                                        .truncate()
-                                                                        .text_color(if is_null {
-                                                                            muted
-                                                                        } else {
-                                                                            fg
-                                                                        })
-                                                                        .child(cell.clone())
-                                                                }))
-                                                                .into_any_element()
-                                                        })
-                                                        .collect::<Vec<_>>()
-                                                },
-                                            )
-                                            .track_scroll(&self.scroll_handle)
-                                            .size_full(),
-                                        ),
-                                    ),
+                                    .child(div().flex_1().min_h_0().w_full().child(list)),
                             ),
                     )
                     .child(ScrollableMask::new(Axis::Horizontal, &self.h_scroll_handle))
@@ -651,5 +660,250 @@ impl Render for ResultsPanel {
                     .child(Scrollbar::vertical(&self.scroll_handle)),
             )
             .into_any_element()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_result_row(
+    r_ix: usize,
+    row: &[String],
+    col_count: usize,
+    col_widths: &[f32],
+    mono: &SharedString,
+    border: gpui::Hsla,
+    fg: gpui::Hsla,
+    muted: gpui::Hsla,
+    surface_alt: gpui::Hsla,
+) -> gpui::AnyElement {
+    h_flex()
+        .id(SharedString::from(format!("res-r-{r_ix}")))
+        .h(px(22.0))
+        .w_full()
+        .border_b_1()
+        .border_color(border)
+        .when(r_ix % 2 == 1, |s| s.bg(surface_alt))
+        .font_family(mono.clone())
+        .font_features(tabular_nums())
+        .text_xs()
+        .children((0..col_count).map(|c_ix| {
+            let cell = row.get(c_ix).map(String::as_str).unwrap_or("NULL");
+            let is_null = cell == "NULL";
+            let cw = col_widths.get(c_ix).copied().unwrap_or(140.0);
+            div()
+                .min_w(px(cw))
+                .flex_basis(px(cw))
+                .flex_grow(cw)
+                .flex_shrink_0()
+                .overflow_hidden()
+                .px_2()
+                .when(c_ix + 1 < col_count, |d| {
+                    d.border_r_1().border_color(border)
+                })
+                .truncate()
+                .text_color(if is_null { muted } else { fg })
+                .child(cell.to_string())
+        }))
+        .into_any_element()
+}
+
+/// Computes compact proportional minimum column widths from headers and the first 40 rows.
+///
+/// When total width fits inside the viewport, GPUI flex-grow distributes remaining width
+/// proportionally across all columns so there is never an awkward trailing gap.
+/// When total width exceeds the viewport, horizontal scrolling activates cleanly.
+fn compute_result_col_widths(cols: &[String], rows: &[Vec<String>]) -> Vec<f32> {
+    let mut max_chars: Vec<usize> = cols.iter().map(|c| c.chars().count()).collect();
+    for row in rows.iter().take(40) {
+        for (c_ix, cell) in row.iter().enumerate() {
+            if let Some(slot) = max_chars.get_mut(c_ix) {
+                let len = cell.chars().count().min(36);
+                if len > *slot {
+                    *slot = len;
+                }
+            }
+        }
+    }
+    max_chars
+        .into_iter()
+        .map(|n| ((n as f32) * 7.8 + 26.0).clamp(84.0, 260.0))
+        .collect()
+}
+
+/// Converts a [`ResultTab`] snapshot into a typed [`ChunkedColumnStore`] on demand for
+/// DataGrip-style export (`CSV`, `SQL INSERT`, `Multi-Row INSERT`, `JSON`, `Excel .xlsx`, etc.).
+#[must_use]
+pub fn result_tab_to_store(tab: &ResultTab) -> ChunkedColumnStore {
+    let metas: Vec<ColumnMeta> = tab
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(ix, name)| ColumnMeta {
+            name: name.clone(),
+            data_type: "TEXT".to_string(),
+            nullable: true,
+            primary_key: false,
+            ordinal: ix as u32,
+            comment: None,
+            is_generated: false,
+        })
+        .collect();
+    let mut store = ChunkedColumnStore::new(metas);
+    let col_count = tab.columns.len();
+    let parsed_rows: Vec<Vec<SqlValue>> = tab
+        .rows
+        .iter()
+        .map(|row| {
+            (0..col_count)
+                .map(|c_ix| {
+                    row.get(c_ix)
+                        .map_or(SqlValue::Null, |cell| parse_result_cell(cell))
+                })
+                .collect()
+        })
+        .collect();
+    store.push_rows(&parsed_rows);
+    store
+}
+
+fn parse_result_cell(cell: &str) -> SqlValue {
+    if cell == "NULL" {
+        return SqlValue::Null;
+    }
+    if cell == "true" {
+        return SqlValue::Bool(true);
+    }
+    if cell == "false" {
+        return SqlValue::Bool(false);
+    }
+    // Preserve leading-zero codes (e.g. "00123") and phone numbers ("+62...") as text.
+    let leading_zero_int = cell.len() > 1 && cell.starts_with('0') && !cell.starts_with("0.");
+    let leading_neg_zero_int = cell.len() > 2 && cell.starts_with("-0") && !cell.starts_with("-0.");
+    if !cell.starts_with('+') && !leading_zero_int && !leading_neg_zero_int {
+        if let Ok(n) = cell.parse::<i64>() {
+            return SqlValue::I64(n);
+        }
+        if cell.contains('.')
+            && let Ok(f) = cell.parse::<f64>()
+            && f.is_finite()
+        {
+            return SqlValue::F64(f);
+        }
+    }
+    SqlValue::Text(cell.to_string())
+}
+
+/// Extracts the likely target table name from a SQL query (ignoring leading `--` comments)
+/// so SQL `INSERT` exports and default export filenames pre-populate cleanly.
+#[must_use]
+pub fn infer_table_name_from_sql(sql: &str, fallback_title: &str) -> String {
+    let stripped: String = sql
+        .lines()
+        .map(|line| line.split("--").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tokens: Vec<&str> = stripped.split_whitespace().collect();
+    if let Some(pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("FROM"))
+        && let Some(tbl) = tokens.get(pos + 1)
+    {
+        let clean = tbl
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '[' | ']' | ';' | '(' | ')' | ','))
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '[' | ']'));
+        if !clean.is_empty() && !clean.eq_ignore_ascii_case("SELECT") {
+            return clean.to_string();
+        }
+    }
+    let clean_fallback: String = fallback_title
+        .trim_start_matches("SELECT ")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    if clean_fallback.is_empty() {
+        "query_result".to_string()
+    } else {
+        clean_fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infers_table_name_through_sql_comments_and_schema_prefix() {
+        assert_eq!(
+            infer_table_name_from_sql(
+                "-- create select query\nSELECT * FROM `fnb_pos`.`tr_saleshead` LIMIT 25;",
+                "-- create select query"
+            ),
+            "tr_saleshead"
+        );
+        assert_eq!(
+            infer_table_name_from_sql("SELECT 1 + 1", "Result"),
+            "Result"
+        );
+    }
+
+    #[test]
+    fn converts_result_tab_preserving_numbers_nulls_and_leading_zero_codes() {
+        let tab = ResultTab {
+            id: 1,
+            title: "SELECT tr_saleshead".into(),
+            pinned: false,
+            sql_preview: "SELECT ID, salesNum, qty, note FROM tr_saleshead".into(),
+            data_source: None,
+            bound_params: Vec::new(),
+            refreshing: false,
+            columns: vec![
+                "ID".into(),
+                "salesNum".into(),
+                "code".into(),
+                "qty".into(),
+                "note".into(),
+            ],
+            rows: vec![vec![
+                "42".into(),
+                "SPKP169656719796".into(),
+                "00123".into(),
+                "12.50".into(),
+                "NULL".into(),
+            ]],
+            affected_rows: None,
+            exec_ms: 1.0,
+            fetch_ms: 0.2,
+            error: None,
+            error_location: None,
+            source_tab_id: None,
+        };
+        let store = result_tab_to_store(&tab);
+        assert_eq!(store.row_count(), 1);
+        assert_eq!(store.cell_as_f64(0, 0), Some(42.0));
+        assert!(store.cell_as_f64(0, 1).is_none());
+        // Leading-zero code must stay text, not numeric 123.
+        assert!(store.cell_as_f64(0, 2).is_none());
+        assert_eq!(store.cell_display(0, 2), "00123");
+        assert_eq!(store.cell_as_f64(0, 3), Some(12.5));
+        assert!(store.is_null(0, 4));
+
+        let sql_out = rudmes_io::extract_text(
+            &store,
+            &[],
+            rudmes_io::ExtractorFormat::SqlInsert,
+            "tr_saleshead",
+            DialectId::MySql,
+            &rudmes_io::CsvOptions::default(),
+        );
+        assert!(sql_out.contains("INSERT INTO `tr_saleshead`"));
+        assert!(sql_out.contains("VALUES (42, 'SPKP169656719796', '00123', 12.5, NULL);"));
     }
 }
