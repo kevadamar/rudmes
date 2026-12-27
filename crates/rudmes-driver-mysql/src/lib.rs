@@ -58,29 +58,27 @@ impl DatabaseDriver for MySqlDriver {
     }
 
     async fn connect(&self, ctx: ConnectContext) -> Result<Arc<dyn SessionHandle>> {
-        let mut opts = OptsBuilder::default()
-            .ip_or_hostname(ctx.effective_host.clone())
-            .tcp_port(if ctx.effective_port > 0 {
-                ctx.effective_port
-            } else {
-                3306
-            })
-            .prefer_socket(false)
-            .tcp_nodelay(true);
+        let build_opts = |with_tls: bool, mode: TlsMode| {
+            let mut opts = OptsBuilder::default()
+                .ip_or_hostname(ctx.effective_host.clone())
+                .tcp_port(if ctx.effective_port > 0 {
+                    ctx.effective_port
+                } else {
+                    3306
+                })
+                .prefer_socket(false)
+                .tcp_nodelay(true);
 
-        if let Some(user) = &ctx.config.username {
-            opts = opts.user(Some(user.clone()));
-        }
-        if let Some(pw) = &ctx.password {
-            opts = opts.pass(Some(pw.expose().to_string()));
-        }
-        if let Some(db) = &ctx.config.database {
-            opts = opts.db_name(Some(db.clone()));
-        }
-
-        let tls_active = match ctx.config.tls_mode {
-            TlsMode::Disable => false,
-            mode => {
+            if let Some(user) = &ctx.config.username {
+                opts = opts.user(Some(user.clone()));
+            }
+            if let Some(pw) = &ctx.password {
+                opts = opts.pass(Some(pw.expose().to_string()));
+            }
+            if let Some(db) = &ctx.config.database {
+                opts = opts.db_name(Some(db.clone()));
+            }
+            if with_tls {
                 let mut ssl = SslOpts::default();
                 if let Some(ca_path) = &ctx.config.tls_ca_cert_path {
                     ssl = ssl.with_root_certs(vec![PathBuf::from(ca_path).into()]);
@@ -89,12 +87,39 @@ impl DatabaseDriver for MySqlDriver {
                     ssl = ssl.with_danger_skip_domain_validation(true);
                 }
                 opts = opts.ssl_opts(ssl);
-                true
+            }
+            opts
+        };
+
+        let (pool, conn, tls_active) = match ctx.config.tls_mode {
+            TlsMode::Disable => {
+                let pool = Pool::new(build_opts(false, TlsMode::Disable));
+                let conn = pool.get_conn().await.map_err(map_mysql_err)?;
+                (pool, conn, false)
+            }
+            TlsMode::Prefer => {
+                let tls_pool = Pool::new(build_opts(true, TlsMode::Prefer));
+                match tls_pool.get_conn().await {
+                    Ok(conn) => (tls_pool, conn, true),
+                    Err(tls_err) => {
+                        tracing::debug!(
+                            error = %tls_err,
+                            "MySQL TLS preferred negotiation failed; retrying without TLS"
+                        );
+                        let _ = tls_pool.disconnect().await;
+                        let plain_pool = Pool::new(build_opts(false, TlsMode::Disable));
+                        let conn = plain_pool.get_conn().await.map_err(map_mysql_err)?;
+                        (plain_pool, conn, false)
+                    }
+                }
+            }
+            mode => {
+                let pool = Pool::new(build_opts(true, mode));
+                let conn = pool.get_conn().await.map_err(map_mysql_err)?;
+                (pool, conn, true)
             }
         };
 
-        let pool = Pool::new(opts);
-        let conn = pool.get_conn().await.map_err(map_mysql_err)?;
         let conn_id = conn.id();
         let alive = Arc::new(AtomicBool::new(true));
 

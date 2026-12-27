@@ -219,6 +219,8 @@ fn main() -> Result<()> {
     // return >85% of their `phys_footprint` back to macOS (`P3-20`).
     mimalloc::option_set(5, 1);
     mimalloc::option_set(15, 0);
+    // Install process-wide rustls aws-lc-rs CryptoProvider before any driver opens TLS.
+    rudmes_crypto::ensure_crypto_provider();
     crash::install_crash_reporter();
     let boot_start = Instant::now();
     let smoke_exit_ms = parse_smoke_exit_ms();

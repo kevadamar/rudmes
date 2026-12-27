@@ -10,4 +10,4 @@ pub mod keychain;
 pub mod tls;
 
 pub use keychain::{InMemorySecretStore, KeychainStore, SecretStore, default_secret_key_id};
-pub use tls::{TlsClientParams, build_tls_client_config};
+pub use tls::{TlsClientParams, build_tls_client_config, ensure_crypto_provider};

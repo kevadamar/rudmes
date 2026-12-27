@@ -64,7 +64,7 @@ impl TokioBridge {
         let runtime = Builder::new_multi_thread()
             .worker_threads(worker_threads)
             .thread_name("rudmes-tokio")
-            .enable_time()
+            .enable_all()
             .build()
             .context("building Tokio runtime")?;
 
@@ -193,5 +193,54 @@ mod tests {
         assert!(!handle.is_cancelled());
         bridge.cancel_all();
         assert!(handle.is_cancelled());
+    }
+
+    #[test]
+    fn runtime_supports_async_tcp_io() {
+        let bridge = TokioBridge::new().unwrap();
+        let (_handle, rx) = bridge.spawn_cancellable(|_token| async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept = tokio::spawn(async move { listener.accept().await.is_ok() });
+            let connected = tokio::net::TcpStream::connect(addr).await.is_ok();
+            let accepted = accept.await.unwrap();
+            connected && accepted
+        });
+        assert!(bridge.runtime.block_on(rx).unwrap());
+    }
+
+    #[test]
+    fn connection_manager_tcp_drivers_never_panic_on_tokio_bridge() {
+        rudmes_crypto::ensure_crypto_provider();
+        let bridge = TokioBridge::new().unwrap();
+        let mut reg = rudmes_driver::DriverRegistry::new();
+        reg.register(Arc::new(rudmes_driver_postgres::PostgresDriver::new()));
+        reg.register(Arc::new(rudmes_driver_mysql::MySqlDriver::new()));
+        let secrets = Arc::new(rudmes_crypto::InMemorySecretStore::new());
+        let mgr = Arc::new(rudmes_driver::ConnectionManager::new(
+            Arc::new(reg),
+            secrets,
+        ));
+
+        // Probe Postgres & MySQL via TlsMode::Prefer (default UI mode) on a closed
+        // loopback port so TCP + rustls negotiation executes inside TokioBridge and
+        // returns a clean structured error (never panicking with IO disabled).
+        for dialect in [
+            rudmes_core::DialectId::PostgreSql,
+            rudmes_core::DialectId::MySql,
+        ] {
+            let mgr_c = mgr.clone();
+            let (_h, rx) = bridge.spawn_cancellable(move |_token| async move {
+                let mut cfg = rudmes_core::DataSourceConfig::new("probe", dialect);
+                cfg.host = Some("127.0.0.1".into());
+                cfg.port = Some(1);
+                cfg.database = Some("test".into());
+                cfg.username = Some("test".into());
+                cfg.tls_mode = rudmes_core::TlsMode::Prefer;
+                mgr_c.test_connection(&cfg, None, None, None).await
+            });
+            let res = bridge.runtime.block_on(rx).unwrap();
+            assert!(res.is_err(), "closed port should return Err, not Ok");
+        }
     }
 }

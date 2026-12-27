@@ -234,13 +234,22 @@ impl ConnectionManager {
         ssh_secret_override: Option<rudmes_core::SecretString>,
         host_key_prompt: Option<HostKeyPromptFn>,
     ) -> Result<DiagnosticsReport> {
+        let password = match password_override {
+            Some(pw) => Some(pw),
+            None => match &config.secret_key_id {
+                Some(key_id) => self.secrets.get_secret(key_id)?,
+                None => None,
+            },
+        };
+        let ssh_secret = match ssh_secret_override {
+            Some(pw) => Some(pw),
+            None => match config.ssh.as_ref().and_then(|s| s.secret_key_id.as_ref()) {
+                Some(key_id) => self.secrets.get_secret(key_id)?,
+                None => None,
+            },
+        };
         let (handle, tunnel) = self
-            .open_raw_with_secrets(
-                config,
-                password_override,
-                ssh_secret_override,
-                host_key_prompt,
-            )
+            .open_raw_with_secrets(config, password, ssh_secret, host_key_prompt)
             .await?;
         let report = handle.ping().await;
         let _ = handle.close().await;
