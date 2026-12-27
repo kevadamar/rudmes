@@ -23,7 +23,7 @@ use crate::explorer::{ExplorerCallbacks, ExplorerPanel};
 use crate::goto_object::open_goto_object_dialog;
 use crate::grid_dialogs::open_local_file_dialog;
 use crate::import_wizard::open_import_wizard;
-use crate::notebook_panel::SqlNotebookPanel;
+use crate::notebook_panel::{NotebookCellOutput, SqlNotebookPanel};
 use crate::palette::open_command_palette;
 use crate::panels::{
     ExplainPanel, ExplainViewNode, FilesPanel, HistoryPanel, OutputEntry, OutputLevel, OutputPanel,
@@ -31,6 +31,7 @@ use crate::panels::{
     StructurePanel, ValueEditorPanel, WelcomePanel,
 };
 use crate::param_dialog::open_param_dialog;
+use crate::phase5_dialogs::open_modify_table_dialog;
 use crate::quick_doc::open_quick_doc_dialog;
 use crate::results_panel::{ResultTab, ResultsPanel};
 use crate::safety_dialogs::{
@@ -43,20 +44,21 @@ use crate::sync::identifier_at_offset;
 use crate::theme::{ThemePreset, apply_rudmes_theme, brutal_ink, brutal_shadow, tabular_nums};
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, WeakEntity, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::TitleBar;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dock::{
-    DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, panel_handle,
+    DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, PanelId, panel_handle,
 };
 use gpui_component::status_bar::StatusBar;
 use gpui_component::theme::{ActiveTheme as _, ThemeMode};
 use gpui_component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use parking_lot::RwLock;
 use rudmes_core::{
-    ColumnMeta, DataSourceConfig, DataSourceId, ErrorLocation, SecretString, SqlValue,
+    ColumnMeta, DataSourceConfig, DataSourceId, DialectId, ErrorLocation, SecretString, SqlValue,
+    quote_ident,
 };
 use rudmes_grid::{ChunkedColumnStore, DEFAULT_MAX_ROW_CAP, DataQuerySpec, load_local_file};
 use rudmes_sql::{bind_parameters, extract_parameters, split_statements};
@@ -254,9 +256,10 @@ pub struct WorkspaceShell {
     problems: Entity<ProblemsPanel>,
     changes: Entity<DatabaseChangesPanel>,
     structure: Entity<StructurePanel>,
+    bottom_panels: HashMap<&'static str, PanelId>,
     active_console_id: Option<String>,
-    consoles: Vec<(String, Entity<SqlConsolePanel>)>,
-    grids: Vec<(String, Entity<DataGridPanel>)>,
+    consoles: Vec<(String, WeakEntity<SqlConsolePanel>)>,
+    grids: Vec<(String, WeakEntity<DataGridPanel>)>,
     active_grid_id: Option<String>,
     next_console_num: usize,
     next_grid_num: usize,
@@ -309,48 +312,108 @@ impl WorkspaceShell {
             on_refresh_ds: Some(Rc::new({
                 let weak = weak_shell.clone();
                 move |cfg, _window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.trigger_refresh(cfg, cx));
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| this.trigger_refresh(cfg, cx));
+                    });
                 }
             })),
             on_edit_ds: Some(Rc::new({
                 let weak = weak_shell.clone();
                 move |scope, cfg, window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.open_ds_dialog(Some((scope, cfg)), window, cx);
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_ds_dialog(Some((scope, cfg)), window, cx);
+                        });
                     });
                 }
             })),
             on_delete_ds: Some(Rc::new({
                 let weak = weak_shell.clone();
                 move |ds_id, _window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.delete_ds(ds_id, cx));
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| this.delete_ds(ds_id, cx));
+                    });
+                }
+            })),
+            on_disconnect_ds: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |ds_id, _window, cx| {
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| this.disconnect_ds(ds_id, cx));
+                    });
+                }
+            })),
+            on_new_console: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |cfg, schema_opt, window, cx| {
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_console_for_ds(cfg, schema_opt, window, cx);
+                        });
+                    });
                 }
             })),
             on_forget_schema: Some(Rc::new({
                 let weak = weak_shell.clone();
                 move |ds_id, schema, _window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if let Some(cat) = &this.hooks.catalog_store {
-                            let _ = cat.forget_schema(ds_id, &schema);
-                        }
-                        this.explorer.update(cx, |e, cx| {
-                            e.rebuild_rows();
-                            cx.notify();
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(cat) = &this.hooks.catalog_store {
+                                let _ = cat.forget_schema(ds_id, &schema);
+                            }
+                            this.explorer.update(cx, |e, cx| {
+                                e.rebuild_rows();
+                                cx.notify();
+                            });
+                            this.set_notice(format!("Forgot cached schema '{schema}'"), cx);
                         });
-                        this.set_notice(format!("Forgot cached schema '{schema}'"), cx);
                     });
                 }
             })),
             on_quick_doc: Some(Rc::new({
                 let weak = weak_shell.clone();
                 move |oid, window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.show_quick_doc(oid, window, cx));
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.show_quick_doc(oid, window, cx));
+                    });
                 }
             })),
             on_jump_to_data: Some(Rc::new({
                 let weak = weak_shell.clone();
                 move |oid, window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.open_table_grid(oid, window, cx));
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.open_table_grid(oid, window, cx));
+                    });
+                }
+            })),
+            on_generate_select: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |oid, window, cx| {
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.generate_select_for_object(oid, window, cx);
+                        });
+                    });
+                }
+            })),
+            on_modify_table: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |oid, window, cx| {
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_modify_table_for_object(oid, window, cx);
+                        });
+                    });
                 }
             })),
             on_select_object: None,
@@ -361,28 +424,40 @@ impl WorkspaceShell {
             on_commit: Some(Rc::new({
                 let weak = weak_shell.clone();
                 move |ds_id, cx| {
-                    let _ = weak.update(cx, |this, cx| this.commit_ds(ds_id, cx));
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| this.commit_ds(ds_id, cx));
+                    });
                 }
             })),
             on_rollback: Some(Rc::new({
                 let weak = weak_shell.clone();
                 move |ds_id, cx| {
-                    let _ = weak.update(cx, |this, cx| this.rollback_ds(ds_id, cx));
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| this.rollback_ds(ds_id, cx));
+                    });
                 }
             })),
             on_disconnect: Some(Rc::new({
                 let weak = weak_shell.clone();
                 move |ds_id, cx| {
-                    let _ = weak.update(cx, |this, cx| this.disconnect_ds(ds_id, cx));
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| this.disconnect_ds(ds_id, cx));
+                    });
                 }
             })),
             on_reset_broken: Some(Rc::new({
                 let weak = weak_shell.clone();
                 move |ds_id, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        (this.hooks.reset_broken_ds)(ds_id);
-                        this.refresh_services(cx);
-                        this.set_notice("Reset broken session — ready to reconnect", cx);
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            (this.hooks.reset_broken_ds)(ds_id);
+                            this.refresh_services(cx);
+                            this.set_notice("Reset broken session — ready to reconnect", cx);
+                        });
                     });
                 }
             })),
@@ -396,7 +471,10 @@ impl WorkspaceShell {
             FilesPanel::new(
                 hooks.history_store.clone(),
                 Some(Rc::new(move |path, window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.open_sql_file(&path, window, cx));
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.open_sql_file(&path, window, cx));
+                    });
                 })),
                 window,
                 cx,
@@ -407,14 +485,17 @@ impl WorkspaceShell {
             let weak = weak_shell.clone();
             ResultsPanel::new(
                 Some(Rc::new(move |src_tab, line, col, msg, window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if let Some(tid) = src_tab
-                            && let Some((_, con)) = this.consoles.iter().find(|(id, _)| id == &tid)
-                        {
-                            con.update(cx, |c, cx| {
-                                c.jump_to_error(line, col, Some(msg), window, cx)
-                            });
-                        }
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(tid) = src_tab
+                                && let Some(con) = this.find_console(&tid)
+                            {
+                                con.update(cx, |c, cx| {
+                                    c.jump_to_error(line, col, Some(msg), window, cx)
+                                });
+                            }
+                        });
                     });
                 })),
                 cx,
@@ -427,8 +508,11 @@ impl WorkspaceShell {
             HistoryPanel::new(
                 hooks.history_store.clone(),
                 Some(Rc::new(move |sql, window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.paste_sql_into_console(sql, window, cx);
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.paste_sql_into_console(sql, window, cx);
+                        });
                     });
                 })),
                 window,
@@ -439,15 +523,13 @@ impl WorkspaceShell {
         let jump_to_active_console: crate::panels::JumpProblemCb = {
             let weak = weak_shell.clone();
             Rc::new(move |line, col, window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    let target = this
-                        .active_console_id
-                        .as_deref()
-                        .and_then(|aid| this.consoles.iter().find(|(id, _)| id == aid))
-                        .or_else(|| this.consoles.last());
-                    if let Some((_, con)) = target {
-                        con.update(cx, |c, cx| c.jump_to_error(line, col, None, window, cx));
-                    }
+                let weak = weak.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(con) = this.active_or_last_console() {
+                            con.update(cx, |c, cx| c.jump_to_error(line, col, None, window, cx));
+                        }
+                    });
                 });
             })
         };
@@ -456,12 +538,17 @@ impl WorkspaceShell {
             let weak = weak_shell.clone();
             ValueEditorPanel::new(
                 Some(Rc::new(move |row, col, val, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if let Some(gid) = this.active_grid_id.clone()
-                            && let Some((_, grid)) = this.grids.iter().find(|(id, _)| id == &gid)
-                        {
-                            grid.update(cx, |g, cx| g.apply_value_editor_edit(row, col, val, cx));
-                        }
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(gid) = this.active_grid_id.clone()
+                                && let Some(grid) = this.find_grid(&gid)
+                            {
+                                grid.update(cx, |g, cx| {
+                                    g.apply_value_editor_edit(row, col, val, cx)
+                                });
+                            }
+                        });
                     });
                 })),
                 window,
@@ -474,26 +561,49 @@ impl WorkspaceShell {
             let weak = weak_shell.clone();
             DatabaseChangesPanel::new(
                 Some(Rc::new(move |stmts, _, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        let Some(ds) = this.default_datasource() else {
-                            this.set_notice("Select a Data Source before submitting DDL batch", cx);
-                            return;
-                        };
-                        if let Some(exec) = this.hooks.execute_sql.clone() {
-                            let count = stmts.len();
-                            for sql in stmts {
-                                exec(ds.clone(), sql, Vec::new(), Box::new(|_, _| {}), cx);
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            let Some(ds) = this.default_datasource() else {
+                                this.set_notice(
+                                    "Select a Data Source before submitting DDL batch",
+                                    cx,
+                                );
+                                return;
+                            };
+                            if let Some(exec) = this.hooks.execute_sql.clone() {
+                                let count = stmts.len();
+                                for sql in stmts {
+                                    exec(ds.clone(), sql, Vec::new(), Box::new(|_, _| {}), cx);
+                                }
+                                this.set_notice(
+                                    format!("Submitted {count} staged DDL statement(s)"),
+                                    cx,
+                                );
                             }
-                            this.set_notice(
-                                format!("Submitted {count} staged DDL statement(s)"),
-                                cx,
-                            );
-                        }
+                        });
                     });
                 })),
                 cx,
             )
         });
+
+        let results_h = panel_handle(results.clone());
+        let services_h = panel_handle(services.clone());
+        let output_h = panel_handle(output);
+        let history_h = panel_handle(history.clone());
+        let explain_h = panel_handle(explain.clone());
+        let problems_h = panel_handle(problems.clone());
+        let changes_h = panel_handle(changes.clone());
+
+        let mut bottom_panels = HashMap::new();
+        bottom_panels.insert("Results", results_h.panel_id(cx));
+        bottom_panels.insert("Services", services_h.panel_id(cx));
+        bottom_panels.insert("Output", output_h.panel_id(cx));
+        bottom_panels.insert("History", history_h.panel_id(cx));
+        bottom_panels.insert("Explain", explain_h.panel_id(cx));
+        bottom_panels.insert("Problems", problems_h.panel_id(cx));
+        bottom_panels.insert("Changes", changes_h.panel_id(cx));
 
         dock_area.update(cx, |area, cx| {
             area.set_bottom_dock_spans_sides(false, cx);
@@ -514,13 +624,13 @@ impl WorkspaceShell {
             area.set_dock(
                 DockPlacement::Bottom,
                 DockLayout::tabs()
-                    .panel_view(panel_handle(results.clone()), cx)
-                    .panel_view(panel_handle(services.clone()), cx)
-                    .panel_view(panel_handle(output), cx)
-                    .panel_view(panel_handle(history.clone()), cx)
-                    .panel_view(panel_handle(explain.clone()), cx)
-                    .panel_view(panel_handle(problems.clone()), cx)
-                    .panel_view(panel_handle(changes.clone()), cx)
+                    .panel_view(results_h, cx)
+                    .panel_view(services_h, cx)
+                    .panel_view(output_h, cx)
+                    .panel_view(history_h, cx)
+                    .panel_view(explain_h, cx)
+                    .panel_view(problems_h, cx)
+                    .panel_view(changes_h, cx)
                     .active_index(0),
                 window,
                 cx,
@@ -598,6 +708,7 @@ impl WorkspaceShell {
             problems,
             changes,
             structure,
+            bottom_panels,
             active_console_id: None,
             consoles: Vec::new(),
             grids: Vec::new(),
@@ -636,56 +747,102 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    fn find_console(&mut self, tab_id: &str) -> Option<Entity<SqlConsolePanel>> {
+        self.consoles.retain(|(_, w)| w.upgrade().is_some());
+        self.consoles
+            .iter()
+            .find(|(id, _)| id == tab_id)
+            .and_then(|(_, w)| w.upgrade())
+    }
+
+    fn active_or_last_console(&mut self) -> Option<Entity<SqlConsolePanel>> {
+        self.consoles.retain(|(_, w)| w.upgrade().is_some());
+        self.active_console_id
+            .as_deref()
+            .and_then(|aid| self.consoles.iter().find(|(id, _)| id == aid))
+            .or_else(|| self.consoles.last())
+            .and_then(|(_, w)| w.upgrade())
+    }
+
+    fn find_grid(&mut self, grid_id: &str) -> Option<Entity<DataGridPanel>> {
+        self.grids.retain(|(_, w)| w.upgrade().is_some());
+        self.grids
+            .iter()
+            .find(|(id, _)| id == grid_id)
+            .and_then(|(_, w)| w.upgrade())
+    }
+
     fn console_callbacks(&self, cx: &mut Context<Self>) -> ConsoleCallbacks {
         let weak = cx.weak_entity();
+        // Every child-to-parent callback defers via `window.defer` / `cx.defer` so the
+        // emitting `SqlConsolePanel` releases its GPUI entity borrow before `WorkspaceShell`
+        // reads or updates it (preventing re-entrant `EntityMap` panics).
         ConsoleCallbacks {
             on_run_sql: Some(Rc::new({
                 let w = weak.clone();
                 move |tab_id, sql, ds, is_script, window, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.run_sql_from_console(tab_id, sql, ds, is_script, window, cx);
+                    let w = w.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.run_sql_from_console(tab_id, sql, ds, is_script, window, cx);
+                        });
                     });
                 }
             })),
             on_cancel: Some(Rc::new({
                 let w = weak.clone();
                 move |ds_id, cx| {
-                    let _ = w.update(cx, |this, cx| this.cancel_ds_query(ds_id, cx));
+                    let w = w.clone();
+                    cx.defer(move |cx| {
+                        let _ = w.update(cx, |this, cx| this.cancel_ds_query(ds_id, cx));
+                    });
                 }
             })),
             on_begin_tx: Some(Rc::new({
                 let w = weak.clone();
                 move |ds, cx| {
-                    let _ = w.update(cx, |this, cx| this.begin_tx_ds(ds, cx));
+                    let w = w.clone();
+                    cx.defer(move |cx| {
+                        let _ = w.update(cx, |this, cx| this.begin_tx_ds(ds, cx));
+                    });
                 }
             })),
             on_commit: Some(Rc::new({
                 let w = weak.clone();
                 move |ds, cx| {
-                    let _ = w.update(cx, |this, cx| this.commit_ds(ds.id, cx));
+                    let w = w.clone();
+                    cx.defer(move |cx| {
+                        let _ = w.update(cx, |this, cx| this.commit_ds(ds.id, cx));
+                    });
                 }
             })),
             on_rollback: Some(Rc::new({
                 let w = weak.clone();
                 move |ds, cx| {
-                    let _ = w.update(cx, |this, cx| this.rollback_ds(ds.id, cx));
+                    let w = w.clone();
+                    cx.defer(move |cx| {
+                        let _ = w.update(cx, |this, cx| this.rollback_ds(ds.id, cx));
+                    });
                 }
             })),
             on_bookmark: Some(Rc::new({
                 let w = weak.clone();
                 move |title, ds_id, line, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        if let Some(st) = &this.hooks.history_store {
-                            let ds_s = ds_id.map(|id| id.to_string());
-                            let _ = st.add_bookmark(
-                                &format!("{title}:{line}"),
-                                "sql_line",
-                                ds_s.as_deref(),
-                                &title,
-                                Some(line),
-                            );
-                        }
-                        this.set_notice(format!("Bookmarked {title} line {line}"), cx);
+                    let w = w.clone();
+                    cx.defer(move |cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            if let Some(st) = &this.hooks.history_store {
+                                let ds_s = ds_id.map(|id| id.to_string());
+                                let _ = st.add_bookmark(
+                                    &format!("{title}:{line}"),
+                                    "sql_line",
+                                    ds_s.as_deref(),
+                                    &title,
+                                    Some(line),
+                                );
+                            }
+                            this.set_notice(format!("Bookmarked {title} line {line}"), cx);
+                        });
                     });
                 }
             })),
@@ -693,115 +850,138 @@ impl WorkspaceShell {
             on_explain: Some(Rc::new({
                 let w = weak.clone();
                 move |sql, ds_opt, analyze, window, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.run_explain(sql, ds_opt, analyze, window, cx);
+                    let w = w.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.run_explain(sql, ds_opt, analyze, window, cx);
+                        });
                     });
                 }
             })),
             on_analyze: Some(Rc::new({
                 let w = weak.clone();
                 move |tab_id, sql, ds_opt, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.active_console_id = Some(tab_id);
-                        let dialect = ds_opt
-                            .as_ref()
-                            .map_or(rudmes_core::DialectId::GenericSql, |d| d.dialect);
-                        let ro = ds_opt.as_ref().is_some_and(|d| d.read_only);
-                        let ds_id = ds_opt.as_ref().map(|d| d.id);
-                        let diags = rudmes_sql::inspect_sql(
-                            &sql,
-                            dialect,
-                            this.hooks.catalog_store.as_ref(),
-                            ds_id,
-                            ro,
-                        );
-                        let outline = rudmes_sql::extract_outline(&sql, dialect);
-                        this.problems
-                            .update(cx, |p, cx| p.set_diagnostics(diags, cx));
-                        this.structure
-                            .update(cx, |s, cx| s.set_outline(outline, cx));
+                    let w = w.clone();
+                    cx.defer(move |cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.active_console_id = Some(tab_id);
+                            let dialect =
+                                ds_opt.as_ref().map_or(DialectId::GenericSql, |d| d.dialect);
+                            let ro = ds_opt.as_ref().is_some_and(|d| d.read_only);
+                            let ds_id = ds_opt.as_ref().map(|d| d.id);
+                            let diags = rudmes_sql::inspect_sql(
+                                &sql,
+                                dialect,
+                                this.hooks.catalog_store.as_ref(),
+                                ds_id,
+                                ro,
+                            );
+                            let outline = rudmes_sql::extract_outline(&sql, dialect);
+                            this.problems
+                                .update(cx, |p, cx| p.set_diagnostics(diags, cx));
+                            this.structure
+                                .update(cx, |s, cx| s.set_outline(outline, cx));
+                        });
                     });
                 }
             })),
             on_complete: Some(Rc::new({
                 let w = weak.clone();
                 move |tab_id, sql, cursor, ds_opt, window, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        let dialect = ds_opt
-                            .as_ref()
-                            .map_or(rudmes_core::DialectId::GenericSql, |d| d.dialect);
-                        let ds_id = ds_opt.as_ref().map(|d| d.id);
-                        let items = rudmes_sql::complete_sql(
-                            &sql,
-                            cursor,
-                            dialect,
-                            this.hooks.catalog_store.as_ref(),
-                            ds_id,
-                        );
-                        let w_ins = cx.weak_entity();
-                        open_completion_dialog(
-                            items,
-                            Rc::new(move |txt, window, cx| {
-                                let _ = w_ins.update(cx, |this, cx| {
-                                    if let Some((_, con)) =
-                                        this.consoles.iter().find(|(id, _)| id == &tab_id)
-                                    {
-                                        con.update(cx, |c, cx| c.append_snippet(txt, window, cx));
-                                    }
-                                });
-                            }),
-                            window,
-                            cx,
-                        );
+                    let w = w.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let dialect =
+                                ds_opt.as_ref().map_or(DialectId::GenericSql, |d| d.dialect);
+                            let ds_id = ds_opt.as_ref().map(|d| d.id);
+                            let items = rudmes_sql::complete_sql(
+                                &sql,
+                                cursor,
+                                dialect,
+                                this.hooks.catalog_store.as_ref(),
+                                ds_id,
+                            );
+                            let w_ins = cx.weak_entity();
+                            open_completion_dialog(
+                                items,
+                                Rc::new(move |txt, window, cx| {
+                                    let w_ins = w_ins.clone();
+                                    let tab_id = tab_id.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = w_ins.update(cx, |this, cx| {
+                                            if let Some(con) = this.find_console(&tab_id) {
+                                                con.update(cx, |c, cx| {
+                                                    c.append_snippet(txt, window, cx)
+                                                });
+                                            }
+                                        });
+                                    });
+                                }),
+                                window,
+                                cx,
+                            );
+                        });
                     });
                 }
             })),
             on_intentions: Some(Rc::new({
                 let w = weak.clone();
                 move |tab_id, sql, _cursor, ds_opt, window, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        let mut options = Vec::new();
-                        if let Some(prev) = rudmes_sql::preview_dml_as_select(&sql) {
-                            options.push(("Preview DML as SELECT".to_string(), prev));
-                        }
-                        if let (Some(cat), Some(ds)) = (&this.hooks.catalog_store, &ds_opt)
-                            && let Some(expanded) = rudmes_sql::expand_column_list(&sql, cat, ds.id)
-                        {
-                            options.push(("Expand SELECT * column list".to_string(), expanded));
-                        }
-                        if let Some(gb) = rudmes_sql::replace_distinct_with_group_by(&sql) {
-                            options.push(("Replace DISTINCT with GROUP BY".to_string(), gb));
-                        }
-                        if let Some(in_expr) = rudmes_sql::convert_equality_to_in(&sql) {
-                            options
-                                .push(("Convert OR equalities to IN (...)".to_string(), in_expr));
-                        }
-                        if let Some(eq_expr) = rudmes_sql::convert_in_to_equality(&sql) {
-                            options
-                                .push(("Convert IN (...) to OR equalities".to_string(), eq_expr));
-                        }
-                        if let Some(cmp) = rudmes_sql::convert_between_to_comparison(&sql) {
-                            options.push(("Convert BETWEEN to >= AND <=".to_string(), cmp));
-                        }
-                        options.push((
-                            "Extract statement into CTE (WITH)".to_string(),
-                            rudmes_sql::extract_cte(&sql, "cte_result"),
-                        ));
-                        let w_ap = cx.weak_entity();
-                        open_intentions_dialog(
-                            options,
-                            Rc::new(move |new_sql, window, cx| {
-                                let _ = w_ap.update(cx, |this, cx| {
-                                    if let Some((_, con)) =
-                                        this.consoles.iter().find(|(id, _)| id == &tab_id)
-                                    {
-                                        con.update(cx, |c, cx| c.set_sql_text(new_sql, window, cx));
-                                    }
-                                });
-                            }),
-                            window,
-                            cx,
-                        );
+                    let w = w.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let mut options = Vec::new();
+                            if let Some(prev) = rudmes_sql::preview_dml_as_select(&sql) {
+                                options.push(("Preview DML as SELECT".to_string(), prev));
+                            }
+                            if let (Some(cat), Some(ds)) = (&this.hooks.catalog_store, &ds_opt)
+                                && let Some(expanded) =
+                                    rudmes_sql::expand_column_list(&sql, cat, ds.id)
+                            {
+                                options.push(("Expand SELECT * column list".to_string(), expanded));
+                            }
+                            if let Some(gb) = rudmes_sql::replace_distinct_with_group_by(&sql) {
+                                options.push(("Replace DISTINCT with GROUP BY".to_string(), gb));
+                            }
+                            if let Some(in_expr) = rudmes_sql::convert_equality_to_in(&sql) {
+                                options.push((
+                                    "Convert OR equalities to IN (...)".to_string(),
+                                    in_expr,
+                                ));
+                            }
+                            if let Some(eq_expr) = rudmes_sql::convert_in_to_equality(&sql) {
+                                options.push((
+                                    "Convert IN (...) to OR equalities".to_string(),
+                                    eq_expr,
+                                ));
+                            }
+                            if let Some(cmp) = rudmes_sql::convert_between_to_comparison(&sql) {
+                                options.push(("Convert BETWEEN to >= AND <=".to_string(), cmp));
+                            }
+                            options.push((
+                                "Extract statement into CTE (WITH)".to_string(),
+                                rudmes_sql::extract_cte(&sql, "cte_result"),
+                            ));
+                            let w_ap = cx.weak_entity();
+                            open_intentions_dialog(
+                                options,
+                                Rc::new(move |new_sql, window, cx| {
+                                    let w_ap = w_ap.clone();
+                                    let tab_id = tab_id.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = w_ap.update(cx, |this, cx| {
+                                            if let Some(con) = this.find_console(&tab_id) {
+                                                con.update(cx, |c, cx| {
+                                                    c.set_sql_text(new_sql, window, cx)
+                                                });
+                                            }
+                                        });
+                                    });
+                                }),
+                                window,
+                                cx,
+                            );
+                        });
                     });
                 }
             })),
@@ -809,53 +989,60 @@ impl WorkspaceShell {
                 let w = weak.clone();
                 move |tab_id, _sql, _cursor, _ds_opt, window, cx| {
                     let w_ins = w.clone();
-                    open_templates_dialog(
-                        rudmes_sql::builtin_templates(),
-                        Rc::new(move |body, window, cx| {
-                            let _ = w_ins.update(cx, |this, cx| {
-                                if let Some((_, con)) =
-                                    this.consoles.iter().find(|(id, _)| id == &tab_id)
-                                {
-                                    con.update(cx, |c, cx| c.set_sql_text(body, window, cx));
-                                }
-                            });
-                        }),
-                        window,
-                        cx,
-                    );
+                    window.defer(cx, move |window, cx| {
+                        open_templates_dialog(
+                            rudmes_sql::builtin_templates(),
+                            Rc::new(move |body, window, cx| {
+                                let w_ins = w_ins.clone();
+                                let tab_id = tab_id.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = w_ins.update(cx, |this, cx| {
+                                        if let Some(con) = this.find_console(&tab_id) {
+                                            con.update(cx, |c, cx| {
+                                                c.set_sql_text(body, window, cx)
+                                            });
+                                        }
+                                    });
+                                });
+                            }),
+                            window,
+                            cx,
+                        );
+                    });
                 }
             })),
             on_ghost_request: Some(Rc::new({
                 let w = weak;
                 move |tab_id, sql, _cursor, ds_opt, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        let Some(hook) = this.hooks.ai_prompt.clone() else {
-                            return;
-                        };
-                        if sql.trim().len() < 4 {
-                            return;
-                        }
-                        let ds_id = ds_opt.as_ref().map(|d| d.id).unwrap_or_default();
-                        let w_done = cx.weak_entity();
-                        hook(
-                            ds_id,
-                            "Generate".to_string(),
-                            format!("Complete the next SQL clause:\n{sql}"),
-                            Box::new(move |res, cx| {
-                                if let Ok(suggestion) = res {
-                                    let _ = w_done.update(cx, |this, cx| {
-                                        if let Some((_, con)) =
-                                            this.consoles.iter().find(|(id, _)| id == &tab_id)
-                                        {
-                                            con.update(cx, |c, cx| {
-                                                c.set_ghost_suggestion(suggestion, "AI", cx);
-                                            });
-                                        }
-                                    });
-                                }
-                            }),
-                            cx,
-                        );
+                    let w = w.clone();
+                    cx.defer(move |cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let Some(hook) = this.hooks.ai_prompt.clone() else {
+                                return;
+                            };
+                            if sql.trim().len() < 4 {
+                                return;
+                            }
+                            let ds_id = ds_opt.as_ref().map(|d| d.id).unwrap_or_default();
+                            let w_done = cx.weak_entity();
+                            hook(
+                                ds_id,
+                                "Generate".to_string(),
+                                format!("Complete the next SQL clause:\n{sql}"),
+                                Box::new(move |res, cx| {
+                                    if let Ok(suggestion) = res {
+                                        let _ = w_done.update(cx, |this, cx| {
+                                            if let Some(con) = this.find_console(&tab_id) {
+                                                con.update(cx, |c, cx| {
+                                                    c.set_ghost_suggestion(suggestion, "AI", cx);
+                                                });
+                                            }
+                                        });
+                                    }
+                                }),
+                                cx,
+                            );
+                        });
                     });
                 }
             })),
@@ -958,7 +1145,8 @@ impl WorkspaceShell {
                 cx,
             )
         });
-        self.consoles.push((id, panel.clone()));
+        self.consoles.push((id.clone(), panel.downgrade()));
+        self.active_console_id = Some(id);
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(
                 panel_handle(panel.clone()),
@@ -969,6 +1157,141 @@ impl WorkspaceShell {
             );
         });
         panel
+    }
+
+    fn open_console_for_ds(
+        &mut self,
+        ds: DataSourceConfig,
+        schema: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let n = self.next_console_num;
+        let (title, initial_sql) = match schema {
+            Some(sc) => {
+                let stmt = match ds.dialect {
+                    DialectId::MySql | DialectId::MariaDb | DialectId::TiDb => {
+                        format!("USE {};\n\n", quote_ident(ds.dialect, &sc))
+                    }
+                    DialectId::PostgreSql | DialectId::CockroachDb | DialectId::Redshift => {
+                        format!("SET search_path TO {};\n\n", quote_ident(ds.dialect, &sc))
+                    }
+                    _ => format!("-- Schema: {sc}\n"),
+                };
+                (format!("{sc}_{n}.sql"), stmt)
+            }
+            None => (
+                format!("console_{n}.sql"),
+                "-- Write SQL and press ⌘↩ to run\n".to_string(),
+            ),
+        };
+        let ds_name = ds.name.clone();
+        let _ = self.open_console_tab(None, title, initial_sql, Some(ds), None, window, cx);
+        self.set_notice(format!("Opened SQL console for '{ds_name}'"), cx);
+    }
+
+    fn generate_select_for_object(
+        &mut self,
+        object_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(cat), Some(ds_store)) = (
+            self.hooks.catalog_store.clone(),
+            self.hooks.datasource_store.clone(),
+        ) else {
+            self.set_notice("Catalog store unavailable", cx);
+            return;
+        };
+        let Ok(Some(detail)) = cat.get_table_detail(object_id) else {
+            self.set_notice("Object not found in local catalog cache", cx);
+            return;
+        };
+        let Some((_, ds)) = ds_store.load_all().ok().and_then(|all| {
+            all.into_iter()
+                .find(|(_, c)| c.id == detail.object.data_source_id)
+        }) else {
+            self.set_notice("Parent data source not found", cx);
+            return;
+        };
+        let qualified = format!(
+            "{}.{}",
+            quote_ident(ds.dialect, &detail.object.schema_name),
+            quote_ident(ds.dialect, &detail.object.name)
+        );
+        let sql = format!("SELECT *\nFROM {qualified}\nLIMIT 100;\n");
+        let title = format!("{}.sql", detail.object.name);
+        let _ = self.open_console_tab(None, title, sql, Some(ds), None, window, cx);
+        self.set_notice(format!("Generated SELECT for {}", detail.object.name), cx);
+    }
+
+    fn open_modify_table_for_object(
+        &mut self,
+        object_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(cat), Some(ds_store)) = (
+            self.hooks.catalog_store.clone(),
+            self.hooks.datasource_store.clone(),
+        ) else {
+            self.set_notice("Catalog store unavailable", cx);
+            return;
+        };
+        let Ok(Some(detail)) = cat.get_table_detail(object_id) else {
+            self.set_notice("Table metadata not found in catalog cache", cx);
+            return;
+        };
+        let Some((_, ds)) = ds_store.load_all().ok().and_then(|all| {
+            all.into_iter()
+                .find(|(_, c)| c.id == detail.object.data_source_id)
+        }) else {
+            self.set_notice("Parent data source not found", cx);
+            return;
+        };
+        let weak_exec = cx.weak_entity();
+        let weak_con = cx.weak_entity();
+        let ds_exec = ds.clone();
+        let ds_con = ds.clone();
+        let table_name = detail.object.name.clone();
+        open_modify_table_dialog(
+            ds.dialect,
+            Some(detail.object.schema_name),
+            detail.object.name,
+            detail.columns,
+            Rc::new(move |sql, _w, cx| {
+                let weak_exec = weak_exec.clone();
+                let ds_exec = ds_exec.clone();
+                cx.defer(move |cx| {
+                    let _ = weak_exec.update(cx, |this, cx| {
+                        if let Some(exec) = this.hooks.execute_sql.clone() {
+                            exec(ds_exec, sql, Vec::new(), Box::new(|_, _| {}), cx);
+                            this.set_notice("Submitted Modify Table DDL", cx);
+                        }
+                    });
+                });
+            }),
+            Rc::new(move |sql, window, cx| {
+                let weak_con = weak_con.clone();
+                let ds_con = ds_con.clone();
+                let table_name = table_name.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak_con.update(cx, |this, cx| {
+                        let _ = this.open_console_tab(
+                            None,
+                            format!("alter_{table_name}.sql"),
+                            sql,
+                            Some(ds_con),
+                            None,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            }),
+            window,
+            cx,
+        );
     }
 
     fn open_sql_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1002,7 +1325,7 @@ impl WorkspaceShell {
     }
 
     fn paste_sql_into_console(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, con)) = self.consoles.last() {
+        if let Some(con) = self.active_or_last_console() {
             con.update(cx, |c, cx| c.set_sql_text(sql, window, cx));
             self.set_notice("Pasted query from history into active console", cx);
         } else {
@@ -1069,10 +1392,8 @@ impl WorkspaceShell {
         }
 
         let (use_params, prev_vals) = self
-            .consoles
-            .iter()
-            .find(|(id, _)| id == &tab_id)
-            .map(|(_, c)| {
+            .find_console(&tab_id)
+            .map(|c| {
                 (
                     c.read(cx).use_parameters(),
                     c.read(cx).param_cache().clone(),
@@ -1094,20 +1415,26 @@ impl WorkspaceShell {
             open_param_dialog(
                 extracted,
                 &prev_vals,
-                Rc::new(move |vals, _window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if let Some((_, con)) = this.consoles.iter().find(|(id, _)| id == &tab_id_c)
-                        {
-                            con.update(cx, |c, _| c.update_param_cache(vals.clone()));
-                        }
-                        this.dispatch_statements(
-                            tab_id_c.clone(),
-                            raw_c.clone(),
-                            ds_c.clone(),
-                            entire_script,
-                            vals,
-                            cx,
-                        );
+                Rc::new(move |vals, window, cx| {
+                    let weak = weak.clone();
+                    let tab_id_c = tab_id_c.clone();
+                    let raw_c = raw_c.clone();
+                    let ds_c = ds_c.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(con) = this.find_console(&tab_id_c) {
+                                con.update(cx, |c, _| c.update_param_cache(vals.clone()));
+                            }
+                            this.open_bottom_drawer("Results", window, cx);
+                            this.dispatch_statements(
+                                tab_id_c,
+                                raw_c,
+                                ds_c,
+                                entire_script,
+                                vals,
+                                cx,
+                            );
+                        });
                     });
                 }),
                 window,
@@ -1146,16 +1473,23 @@ impl WorkspaceShell {
                 label,
                 desc,
                 ds.env_tag.is_production(),
-                Rc::new(move |_, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.dispatch_statements(
-                            tid_d.clone(),
-                            sql_d.clone(),
-                            ds_d.clone(),
-                            entire_script,
-                            HashMap::new(),
-                            cx,
-                        );
+                Rc::new(move |window, cx| {
+                    let weak = weak.clone();
+                    let tid_d = tid_d.clone();
+                    let sql_d = sql_d.clone();
+                    let ds_d = ds_d.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_bottom_drawer("Results", window, cx);
+                            this.dispatch_statements(
+                                tid_d,
+                                sql_d,
+                                ds_d,
+                                entire_script,
+                                HashMap::new(),
+                                cx,
+                            );
+                        });
                     });
                 }),
                 window,
@@ -1164,6 +1498,7 @@ impl WorkspaceShell {
             return;
         }
 
+        self.open_bottom_drawer("Results", window, cx);
         self.dispatch_statements(tab_id, raw_sql, ds, entire_script, HashMap::new(), cx);
     }
 
@@ -1192,7 +1527,7 @@ impl WorkspaceShell {
             return;
         }
 
-        if let Some((_, con)) = self.consoles.iter().find(|(id, _)| id == &tab_id) {
+        if let Some(con) = self.find_console(&tab_id) {
             con.update(cx, |c, cx| c.set_running(true, cx));
         }
 
@@ -1279,9 +1614,7 @@ impl WorkspaceShell {
                         }
                         this.history.update(cx, |h, cx| h.reload(cx));
 
-                        if is_last
-                            && let Some((_, con)) = this.consoles.iter().find(|(id, _)| id == &tid)
-                        {
+                        if is_last && let Some(con) = this.find_console(&tid) {
                             con.update(cx, |c, cx| c.set_running(false, cx));
                         }
                         if let Some(err) = outcome.error {
@@ -1333,7 +1666,13 @@ impl WorkspaceShell {
                 Box::new(move |res, cx| {
                     let _ = weak.update(cx, |this, cx| match res {
                         Ok(()) => {
-                            for (_, c) in &this.consoles {
+                            this.consoles.retain(|(_, w)| w.upgrade().is_some());
+                            let live: Vec<_> = this
+                                .consoles
+                                .iter()
+                                .filter_map(|(_, w)| w.upgrade())
+                                .collect();
+                            for c in live {
                                 if c.read(cx).data_source().is_some_and(|d| d.id == ds_id) {
                                     c.update(cx, |p, cx| p.set_in_transaction(true, cx));
                                 }
@@ -1359,7 +1698,13 @@ impl WorkspaceShell {
                 Box::new(move |res, cx| {
                     let _ = weak.update(cx, |this, cx| match res {
                         Ok(()) => {
-                            for (_, c) in &this.consoles {
+                            this.consoles.retain(|(_, w)| w.upgrade().is_some());
+                            let live: Vec<_> = this
+                                .consoles
+                                .iter()
+                                .filter_map(|(_, w)| w.upgrade())
+                                .collect();
+                            for c in live {
                                 if c.read(cx).data_source().is_some_and(|d| d.id == ds_id) {
                                     c.update(cx, |p, cx| p.set_in_transaction(false, cx));
                                 }
@@ -1385,7 +1730,13 @@ impl WorkspaceShell {
                 Box::new(move |res, cx| {
                     let _ = weak.update(cx, |this, cx| match res {
                         Ok(()) => {
-                            for (_, c) in &this.consoles {
+                            this.consoles.retain(|(_, w)| w.upgrade().is_some());
+                            let live: Vec<_> = this
+                                .consoles
+                                .iter()
+                                .filter_map(|(_, w)| w.upgrade())
+                                .collect();
+                            for c in live {
                                 if c.read(cx).data_source().is_some_and(|d| d.id == ds_id) {
                                     c.update(cx, |p, cx| p.set_in_transaction(false, cx));
                                 }
@@ -1449,20 +1800,23 @@ impl WorkspaceShell {
             parse_url: self.hooks.parse_url.clone(),
             on_test: self.hooks.test_connection.clone(),
             on_save: Rc::new(move |req, _window, cx| {
-                let _ = weak.update(cx, |this, cx| match (this.hooks.save_datasource)(req) {
-                    Ok(saved) => {
-                        this.reload_datasources(cx);
-                        this.set_notice(
-                            format!("Saved data source '{}' (Keychain secured)", saved.name),
-                            cx,
-                        );
-                        this.trigger_refresh(saved, cx);
-                    }
-                    Err(err) => {
-                        this.push_log(OutputLevel::Error, format!("Save failed: {err}"));
-                        this.status_message = SharedString::from(format!("Error: {err}"));
-                        cx.notify();
-                    }
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| match (this.hooks.save_datasource)(req) {
+                        Ok(saved) => {
+                            this.reload_datasources(cx);
+                            this.set_notice(
+                                format!("Saved data source '{}' (Keychain secured)", saved.name),
+                                cx,
+                            );
+                            this.trigger_refresh(saved, cx);
+                        }
+                        Err(err) => {
+                            this.push_log(OutputLevel::Error, format!("Save failed: {err}"));
+                            this.status_message = SharedString::from(format!("Error: {err}"));
+                            cx.notify();
+                        }
+                    });
                 });
             }),
         };
@@ -1481,8 +1835,7 @@ impl WorkspaceShell {
             Box::new(move |res, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     if res.ok {
-                        this.explorer
-                            .update(cx, |e, cx| e.expand_and_reload(res.ds_id, cx));
+                        this.explorer.update(cx, |e, cx| e.reload_catalog(cx));
                         this.push_log(OutputLevel::Info, res.message.clone());
                     } else {
                         this.push_log(OutputLevel::Error, res.message.clone());
@@ -1534,45 +1887,57 @@ impl WorkspaceShell {
                 let w = weak.clone();
                 move |ds, sql, count_only, _win, cx| {
                     let gid = gid_reload.clone();
-                    let _ = w.update(cx, |this, cx| {
-                        this.reload_grid_from_server(gid, ds, sql, count_only, cx);
+                    let w = w.clone();
+                    cx.defer(move |cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.reload_grid_from_server(gid, ds, sql, count_only, cx);
+                        });
                     });
                 }
             })),
             on_submit_dml: Some(Rc::new({
                 let w = weak.clone();
                 move |ds, stmts, _win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        if let Some(exec) = this.hooks.execute_sql.clone() {
-                            for stmt in stmts {
-                                exec(ds.clone(), stmt, Vec::new(), Box::new(|_, _| {}), cx);
+                    let w = w.clone();
+                    cx.defer(move |cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            if let Some(exec) = this.hooks.execute_sql.clone() {
+                                for stmt in stmts {
+                                    exec(ds.clone(), stmt, Vec::new(), Box::new(|_, _| {}), cx);
+                                }
+                                this.set_notice("Submitted staged DML statements", cx);
                             }
-                            this.set_notice("Submitted staged DML statements", cx);
-                        }
+                        });
                     });
                 }
             })),
             on_open_console: Some(Rc::new({
                 let w = weak.clone();
                 move |ds, sql, window, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        let _ = this.open_console_tab(
-                            None,
-                            "dml_preview.sql".into(),
-                            sql,
-                            ds,
-                            None,
-                            window,
-                            cx,
-                        );
+                    let w = w.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let _ = this.open_console_tab(
+                                None,
+                                "dml_preview.sql".into(),
+                                sql,
+                                ds,
+                                None,
+                                window,
+                                cx,
+                            );
+                        });
                     });
                 }
             })),
             on_open_fk: Some(Rc::new({
                 let w = weak.clone();
                 move |ds, table_name, sql, window, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.open_query_grid(table_name, ds, sql, window, cx);
+                    let w = w.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.open_query_grid(table_name, ds, sql, window, cx);
+                        });
                     });
                 }
             })),
@@ -1580,17 +1945,20 @@ impl WorkspaceShell {
                 let w = weak.clone();
                 move |cell, col_stats, window, cx| {
                     let gid = gid_inspect.clone();
-                    let _ = w.update(cx, |this, cx| {
-                        this.active_grid_id = Some(gid);
-                        let cname = cell.column_name.clone();
-                        this.value_editor
-                            .update(cx, |ve, cx| ve.set_cell(cell.clone(), window, cx));
-                        this.stats
-                            .update(cx, |s, cx| s.set_stats(cname, col_stats, cx));
-                        this.set_notice(
-                            format!("Selected {} (R{})", cell.column_name, cell.row + 1),
-                            cx,
-                        );
+                    let w = w.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.active_grid_id = Some(gid);
+                            let cname = cell.column_name.clone();
+                            this.value_editor
+                                .update(cx, |ve, cx| ve.set_cell(cell.clone(), window, cx));
+                            this.stats
+                                .update(cx, |s, cx| s.set_stats(cname, col_stats, cx));
+                            this.set_notice(
+                                format!("Selected {} (R{})", cell.column_name, cell.row + 1),
+                                cx,
+                            );
+                        });
                     });
                 }
             })),
@@ -1613,7 +1981,7 @@ impl WorkspaceShell {
         let gid_c = gid.clone();
         let panel =
             cx.new(|cx| DataGridPanel::new(gid_c, title, source, store, cat, cbs, window, cx));
-        self.grids.push((gid.clone(), panel.clone()));
+        self.grids.push((gid.clone(), panel.downgrade()));
         self.active_grid_id = Some(gid);
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
@@ -1703,7 +2071,7 @@ impl WorkspaceShell {
                                 .collect();
                             st.set_columns(merged);
                         }
-                        if let Some((_, g)) = this.grids.iter().find(|(id, _)| id == &gid) {
+                        if let Some(g) = this.find_grid(&gid) {
                             let rc = store_arc.row_count();
                             g.update(cx, |panel, cx| panel.replace_store(store_arc, cx));
                             this.set_notice(format!("Loaded {rc} rows into Data Grid"), cx);
@@ -1750,7 +2118,7 @@ impl WorkspaceShell {
             Box::new(move |res, cx| {
                 let _ = weak.update(cx, |this, cx| match res {
                     Ok(store_arc) => {
-                        if let Some((_, g)) = this.grids.iter().find(|(id, _)| id == &gid) {
+                        if let Some(g) = this.find_grid(&gid) {
                             g.update(cx, |panel, cx| panel.replace_store(store_arc, cx));
                         }
                     }
@@ -1781,7 +2149,7 @@ impl WorkspaceShell {
             Box::new(move |res, cx| {
                 let _ = weak.update(cx, |this, cx| match res {
                     Ok(store_arc) => {
-                        if let Some((_, g)) = this.grids.iter().find(|(id, _)| id == &gid) {
+                        if let Some(g) = this.find_grid(&gid) {
                             if count_only {
                                 if let Ok(total) = store_arc.cell_display(0, 0).parse::<u64>() {
                                     g.update(cx, |p, cx| p.set_total_rows(total, cx));
@@ -1822,7 +2190,7 @@ impl WorkspaceShell {
                 p.file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("SQLite File"),
-                rudmes_core::DialectId::Sqlite,
+                DialectId::Sqlite,
             );
             cfg.file_path = Some(path.to_string());
             self.open_ds_dialog(Some((DataSourceScope::Global, cfg)), window, cx);
@@ -1900,11 +2268,16 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom) {
-            self.dock_area.update(cx, |area, cx| {
+        let target_id = self.bottom_panels.get(label).copied();
+        let was_closed = !self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
+        self.dock_area.update(cx, |area, cx| {
+            if was_closed {
                 area.toggle_dock(DockPlacement::Bottom, window, cx);
-            });
-        }
+            }
+            if let Some(pid) = target_id {
+                area.select_panel(pid, window, cx);
+            }
+        });
         self.set_notice(format!("Focused {label} panel"), cx);
     }
 
@@ -2063,25 +2436,28 @@ impl WorkspaceShell {
                                     open_import_wizard(
                                         ds,
                                         Rc::new(move |target_ds, stmts, _, cx| {
-                                            let _ = weak.update(cx, |this, cx| {
-                                                if let Some(exec) = this.hooks.execute_sql.clone() {
-                                                    let count = stmts.len();
-                                                    for stmt in stmts {
-                                                        exec(
-                                                            target_ds.clone(),
-                                                            stmt,
-                                                            Vec::new(),
-                                                            Box::new(|_, _| {}),
+                                            let weak = weak.clone();
+                                            cx.defer(move |cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    if let Some(exec) = this.hooks.execute_sql.clone() {
+                                                        let count = stmts.len();
+                                                        for stmt in stmts {
+                                                            exec(
+                                                                target_ds.clone(),
+                                                                stmt,
+                                                                Vec::new(),
+                                                                Box::new(|_, _| {}),
+                                                                cx,
+                                                            );
+                                                        }
+                                                        this.set_notice(
+                                                            format!(
+                                                                "Executed {count} import statement(s)"
+                                                            ),
                                                             cx,
                                                         );
                                                     }
-                                                    this.set_notice(
-                                                        format!(
-                                                            "Executed {count} import statement(s)"
-                                                        ),
-                                                        cx,
-                                                    );
-                                                }
+                                                });
                                             });
                                         }),
                                         w,
@@ -2300,7 +2676,12 @@ impl Render for WorkspaceShell {
                 open_goto_object_dialog(
                     cat,
                     Rc::new(move |oid, window, cx| {
-                        let _ = weak.update(cx, |this, cx| this.show_quick_doc(oid, window, cx));
+                        let weak = weak.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.show_quick_doc(oid, window, cx);
+                            });
+                        });
                     }),
                     window,
                     cx,
@@ -2339,9 +2720,9 @@ impl Render for WorkspaceShell {
                 hook(
                     Box::new(move |res, cx| {
                         let _ = weak.update(cx, |this, cx| match res {
-                            Ok(cfg) => {
+                            Ok(_cfg) => {
                                 this.reload_datasources(cx);
-                                this.explorer.update(cx, |e, cx| e.expand_and_reload(cfg.id, cx));
+                                this.explorer.update(cx, |e, cx| e.reload_catalog(cx));
                                 this.refresh_telemetry(cx);
                                 this.set_notice("Demo SQLite DB ready — press ⌘T for SQL Console or ⌘O to search!", cx);
                             }
@@ -2415,30 +2796,33 @@ impl Render for WorkspaceShell {
                 let weak = cx.weak_entity();
                 open_local_file_dialog(
                     Rc::new(move |path, _w, cx| {
-                        let _ = weak.update(cx, |this, cx| match std::fs::read_to_string(&path) {
-                            Ok(xml) => {
-                                let report = rudmes_io::import_datagrip_xml(&xml);
-                                let mut saved = 0usize;
-                                for cfg in report.imported {
-                                    if let Some(st) = &this.hooks.datasource_store
-                                        && st.upsert(DataSourceScope::Global, &cfg).is_ok()
-                                    {
-                                        saved += 1;
+                        let weak = weak.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| match std::fs::read_to_string(&path) {
+                                Ok(xml) => {
+                                    let report = rudmes_io::import_datagrip_xml(&xml);
+                                    let mut saved = 0usize;
+                                    for cfg in report.imported {
+                                        if let Some(st) = &this.hooks.datasource_store
+                                            && st.upsert(DataSourceScope::Global, &cfg).is_ok()
+                                        {
+                                            saved += 1;
+                                        }
                                     }
+                                    this.reload_datasources(cx);
+                                    this.set_notice(
+                                        format!(
+                                            "Imported {saved} DataGrip data source(s) (enter passwords into Keychain); {} skipped",
+                                            report.skipped.len()
+                                        ),
+                                        cx,
+                                    );
                                 }
-                                this.reload_datasources(cx);
-                                this.set_notice(
-                                    format!(
-                                        "Imported {saved} DataGrip data source(s) (enter passwords into Keychain); {} skipped",
-                                        report.skipped.len()
-                                    ),
-                                    cx,
-                                );
-                            }
-                            Err(err) => {
-                                this.push_log(OutputLevel::Error, format!("Import failed: {err}"));
-                                cx.notify();
-                            }
+                                Err(err) => {
+                                    this.push_log(OutputLevel::Error, format!("Import failed: {err}"));
+                                    cx.notify();
+                                }
+                            });
                         });
                     }),
                     window,
@@ -2449,8 +2833,11 @@ impl Render for WorkspaceShell {
                 let weak = cx.weak_entity();
                 open_local_file_dialog(
                     Rc::new(move |path, window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.open_local_data_file(&path, window, cx);
+                        let weak = weak.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.open_local_data_file(&path, window, cx);
+                            });
                         });
                     }),
                     window,
@@ -2488,23 +2875,13 @@ impl Render for WorkspaceShell {
                 this.set_notice("Open a SQL Console (⌘T) to bookmark lines", cx);
             }))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
-                let target = this
-                    .active_console_id
-                    .as_deref()
-                    .and_then(|aid| this.consoles.iter().find(|(id, _)| id == aid))
-                    .or_else(|| this.consoles.last());
-                if let Some((_, con)) = target {
+                if let Some(con) = this.active_or_last_console() {
                     con.update(cx, |c, cx| c.format_buffer(window, cx));
                     this.set_notice("Formatted SQL buffer", cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ScrollFromEditor, window, cx| {
-                let target = this
-                    .active_console_id
-                    .as_deref()
-                    .and_then(|aid| this.consoles.iter().find(|(id, _)| id == aid))
-                    .or_else(|| this.consoles.last());
-                if let Some((_, con)) = target {
+                if let Some(con) = this.active_or_last_console() {
                     let sql = con.read(cx).sql_text(cx);
                     let pos = con.read(cx).cursor_offset(cx);
                     if let Some(ident) = identifier_at_offset(&sql, pos) {
@@ -2519,7 +2896,85 @@ impl Render for WorkspaceShell {
                     .update(cx, |area, cx| area.toggle_dock(DockPlacement::Left, window, cx));
             }))
             .on_action(cx.listener(|this, _: &OpenNotebook, window, cx| {
-                let panel = cx.new(|cx| SqlNotebookPanel::new(None, window, cx));
+                let weak_shell = cx.weak_entity();
+                let panel = cx.new(|cx| {
+                    let weak_nb: WeakEntity<SqlNotebookPanel> = cx.weak_entity();
+                    let on_run = Rc::new(move |cell_id: u64, sql: String, _w: &mut Window, cx: &mut App| {
+                        let weak_shell = weak_shell.clone();
+                        let weak_nb = weak_nb.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak_shell.update(cx, |this, cx| {
+                                let Some(ds) = this.default_datasource() else {
+                                    let _ = weak_nb.update(cx, |nb, cx| {
+                                        nb.set_cell_output(
+                                            cell_id,
+                                            NotebookCellOutput {
+                                                columns: Vec::new(),
+                                                rows: Vec::new(),
+                                                status: "Select or create a Data Source first".into(),
+                                                is_error: true,
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                    return;
+                                };
+                                let Some(exec) = this.hooks.execute_sql.clone() else {
+                                    return;
+                                };
+                                let acc_cols = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+                                let acc_rows = Rc::new(std::cell::RefCell::new(Vec::<Vec<String>>::new()));
+                                let nb_target = weak_nb.clone();
+                                exec(
+                                    ds,
+                                    sql,
+                                    Vec::new(),
+                                    Box::new(move |outcome, cx| {
+                                        if !outcome.columns.is_empty() {
+                                            *acc_cols.borrow_mut() = outcome.columns;
+                                        }
+                                        if !outcome.rows.is_empty() {
+                                            let mut rows = acc_rows.borrow_mut();
+                                            if rows.len() < 100 {
+                                                let take = 100 - rows.len();
+                                                rows.extend(outcome.rows.into_iter().take(take));
+                                            }
+                                        }
+                                        if !outcome.is_done {
+                                            return;
+                                        }
+                                        let out = if let Some(err) = outcome.error {
+                                            NotebookCellOutput {
+                                                columns: Vec::new(),
+                                                rows: Vec::new(),
+                                                status: err,
+                                                is_error: true,
+                                            }
+                                        } else {
+                                            let rows = std::mem::take(&mut *acc_rows.borrow_mut());
+                                            let cols = std::mem::take(&mut *acc_cols.borrow_mut());
+                                            let status = match outcome.affected_rows {
+                                                Some(n) => format!("{n} affected ({:.1} ms)", outcome.exec_ms),
+                                                None => format!("{} rows ({:.1} ms)", rows.len(), outcome.exec_ms),
+                                            };
+                                            NotebookCellOutput {
+                                                columns: cols,
+                                                rows,
+                                                status,
+                                                is_error: false,
+                                            }
+                                        };
+                                        let _ = nb_target.update(cx, |nb, cx| {
+                                            nb.set_cell_output(cell_id, out, cx);
+                                        });
+                                    }),
+                                    cx,
+                                );
+                            });
+                        });
+                    });
+                    SqlNotebookPanel::new(Some(on_run), window, cx)
+                });
                 this.dock_area.update(cx, |area, cx| {
                     area.add_panel_view(
                         panel_handle(panel),
@@ -2562,45 +3017,40 @@ impl Render for WorkspaceShell {
                         let Some(hook) = ai_hook.clone() else {
                             return;
                         };
-                        let weak_inner = weak.clone();
+                        let weak = weak.clone();
                         let ds_id = ds_opt.as_ref().map(|d| d.id).unwrap_or_default();
-                        let _ = weak.update(cx, |this, cx| {
-                            this.set_notice(format!("Running AI {mode} (schema-only)…"), cx);
-                        });
-                        hook(
-                            ds_id,
-                            mode,
-                            prompt,
-                            Box::new(move |res, cx| {
-                                let _ = weak_inner.update(cx, |this, cx| match res {
-                                    Ok(sql) => {
-                                        let target = this
-                                            .active_console_id
-                                            .as_deref()
-                                            .and_then(|aid| {
-                                                this.consoles.iter().find(|(id, _)| id == aid)
-                                            })
-                                            .or_else(|| this.consoles.last())
-                                            .cloned();
-                                        if let Some((_, con)) = target {
-                                            con.update(cx, |c, cx| {
-                                                c.set_ghost_suggestion(sql, "BYOK", cx);
-                                            });
-                                            this.set_notice(
-                                                "AI suggestion ready (Accept Tab / Word ⌘→ / Dismiss)",
-                                                cx,
-                                            );
-                                        } else {
-                                            this.set_notice("AI returned SQL — open a console (⌘T)", cx);
+                        cx.defer(move |cx| {
+                            let weak_inner = weak.clone();
+                            let _ = weak.update(cx, |this, cx| {
+                                this.set_notice(format!("Running AI {mode} (schema-only)…"), cx);
+                            });
+                            hook(
+                                ds_id,
+                                mode,
+                                prompt,
+                                Box::new(move |res, cx| {
+                                    let _ = weak_inner.update(cx, |this, cx| match res {
+                                        Ok(sql) => {
+                                            if let Some(con) = this.active_or_last_console() {
+                                                con.update(cx, |c, cx| {
+                                                    c.set_ghost_suggestion(sql, "BYOK", cx);
+                                                });
+                                                this.set_notice(
+                                                    "AI suggestion ready (Accept Tab / Word ⌘→ / Dismiss)",
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.set_notice("AI returned SQL — open a console (⌘T)", cx);
+                                            }
                                         }
-                                    }
-                                    Err(err) => {
-                                        this.set_notice(format!("AI error: {err}"), cx);
-                                    }
-                                });
-                            }),
-                            cx,
-                        );
+                                        Err(err) => {
+                                            this.set_notice(format!("AI error: {err}"), cx);
+                                        }
+                                    });
+                                }),
+                                cx,
+                            );
+                        });
                     }),
                     window,
                     cx,

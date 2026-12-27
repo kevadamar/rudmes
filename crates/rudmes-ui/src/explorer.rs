@@ -3,14 +3,15 @@
 use crate::actions::{NewConnection, SHORTCUT_NEW_CONNECTION, TryDemoDb, tooltip_with_shortcut};
 use crate::theme::{brutal_ink, brutal_shadow, brutal_tint, hex_to_hsla, tabular_nums};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, UniformListScrollHandle, Window, div,
     prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::theme::ActiveTheme as _;
 use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
 use regex::Regex;
@@ -39,6 +40,7 @@ pub enum ExplorerRow {
     },
     Schema {
         ds_id: DataSourceId,
+        config: Box<DataSourceConfig>,
         schema_name: String,
         depth: usize,
         expanded: bool,
@@ -53,10 +55,14 @@ pub enum ExplorerRow {
 pub type RefreshDsCb = Rc<dyn Fn(DataSourceConfig, &mut Window, &mut App)>;
 pub type EditDsCb = Rc<dyn Fn(DataSourceScope, DataSourceConfig, &mut Window, &mut App)>;
 pub type DeleteDsCb = Rc<dyn Fn(DataSourceId, &mut Window, &mut App)>;
+pub type DisconnectDsCb = Rc<dyn Fn(DataSourceId, &mut Window, &mut App)>;
+pub type NewConsoleCb = Rc<dyn Fn(DataSourceConfig, Option<String>, &mut Window, &mut App)>;
 pub type ForgetSchemaCb = Rc<dyn Fn(DataSourceId, String, &mut Window, &mut App)>;
 pub type QuickDocCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
 pub type SelectObjectCb = Rc<dyn Fn(i64, &mut App)>;
 pub type JumpToDataCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
+pub type GenerateSelectCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
+pub type ModifyTableCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
 pub type IsConnectedCb = Arc<dyn Fn(DataSourceId) -> bool + Send + Sync>;
 
 /// Callback bundle wired by [`crate::WorkspaceShell`] for Explorer actions.
@@ -65,9 +71,13 @@ pub struct ExplorerCallbacks {
     pub on_refresh_ds: Option<RefreshDsCb>,
     pub on_edit_ds: Option<EditDsCb>,
     pub on_delete_ds: Option<DeleteDsCb>,
+    pub on_disconnect_ds: Option<DisconnectDsCb>,
+    pub on_new_console: Option<NewConsoleCb>,
     pub on_forget_schema: Option<ForgetSchemaCb>,
     pub on_quick_doc: Option<QuickDocCb>,
     pub on_jump_to_data: Option<JumpToDataCb>,
+    pub on_generate_select: Option<GenerateSelectCb>,
+    pub on_modify_table: Option<ModifyTableCb>,
     pub on_select_object: Option<SelectObjectCb>,
     pub is_connected: Option<IsConnectedCb>,
 }
@@ -141,33 +151,22 @@ impl ExplorerPanel {
     }
 
     /// Replaces the displayed data source list and refreshes visible rows from disk cache.
+    ///
+    /// Keeps folders, data sources, and schemas collapsed by default unless the user
+    /// explicitly expanded them.
     pub fn set_data_sources(
         &mut self,
         sources: Vec<(DataSourceScope, DataSourceConfig)>,
         cx: &mut Context<Self>,
     ) {
         self.data_sources = sources;
-        for (_, cfg) in &self.data_sources {
-            if let Some(folder) = &cfg.folder
-                && !folder.is_empty()
-            {
-                self.expanded_folders.insert(folder.clone());
-            }
-        }
         self.rebuild_rows();
         cx.notify();
     }
 
-    /// Expands a data source and reloads cached rows (used after refresh / Demo DB).
-    pub fn expand_and_reload(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
-        self.expanded_ds.insert(ds_id);
-        if let Some(catalog) = &self.catalog
-            && let Ok(schemas) = catalog.list_schemas(ds_id)
-        {
-            for s in schemas {
-                self.expanded_schemas.insert((ds_id, s.schema_name));
-            }
-        }
+    /// Reloads cached catalog counts and visible rows without auto-expanding
+    /// data sources or schemas (preserving the user's current expand state).
+    pub fn reload_catalog(&mut self, cx: &mut Context<Self>) {
         self.rebuild_rows();
         cx.notify();
     }
@@ -245,7 +244,7 @@ impl ExplorerPanel {
 
                 out.push(ExplorerRow::DataSource {
                     scope,
-                    config: Box::new(cfg),
+                    config: Box::new(cfg.clone()),
                     depth: base_depth,
                     expanded,
                     object_count,
@@ -288,6 +287,7 @@ impl ExplorerPanel {
 
                     out.push(ExplorerRow::Schema {
                         ds_id,
+                        config: Box::new(cfg.clone()),
                         schema_name: s.schema_name.clone(),
                         depth: base_depth + 1,
                         expanded: schema_expanded,
@@ -307,6 +307,14 @@ impl ExplorerPanel {
         }
 
         self.rows = out;
+    }
+
+    fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.expanded_folders.clear();
+        self.expanded_ds.clear();
+        self.expanded_schemas.clear();
+        self.rebuild_rows();
+        cx.notify();
     }
 
     fn toggle_folder(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -360,6 +368,8 @@ impl ExplorerPanel {
                     "icons/chevron-right.svg"
                 };
                 let name_click = name.clone();
+                let name_menu = name.clone();
+                let weak_self = cx.weak_entity();
                 h_flex()
                     .id(SharedString::from(format!("exp-folder-{ix}")))
                     .h(px(26.0))
@@ -373,6 +383,41 @@ impl ExplorerPanel {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_folder(&name_click, cx);
                     }))
+                    .context_menu(move |menu, _, _| {
+                        let w_toggle = weak_self.clone();
+                        let w_collapse = weak_self.clone();
+                        let folder_toggle = name_menu.clone();
+                        menu.label(name_menu.clone())
+                            .item(
+                                PopupMenuItem::new(if expanded {
+                                    "Collapse Folder"
+                                } else {
+                                    "Expand Folder"
+                                })
+                                .icon(Icon::empty().path(chevron))
+                                .on_click(move |_, _, cx| {
+                                    let _ = w_toggle.update(cx, |this, cx| {
+                                        this.toggle_folder(&folder_toggle, cx);
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Collapse All")
+                                    .icon(Icon::empty().path("icons/chevrons-down-up.svg"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ =
+                                            w_collapse.update(cx, |this, cx| this.collapse_all(cx));
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("New Connection…")
+                                    .icon(Icon::empty().path("icons/plus.svg"))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(NewConnection), cx);
+                                    }),
+                            )
+                    })
                     .child(Icon::empty().path(chevron).xsmall().text_color(muted))
                     .child(
                         Icon::empty()
@@ -424,9 +469,16 @@ impl ExplorerPanel {
                 let show_badge = !matches!(config.env_tag, EnvironmentTag::Local);
                 let cfg_refresh = (*config).clone();
                 let cfg_edit = (*config).clone();
+                let cfg_menu = (*config).clone();
                 let on_refresh = self.callbacks.on_refresh_ds.clone();
                 let on_edit = self.callbacks.on_edit_ds.clone();
                 let on_delete = self.callbacks.on_delete_ds.clone();
+                let on_disconnect = self.callbacks.on_disconnect_ds.clone();
+                let on_new_console = self.callbacks.on_new_console.clone();
+                let on_refresh_m = on_refresh.clone();
+                let on_edit_m = on_edit.clone();
+                let on_delete_m = on_delete.clone();
+                let weak_self = cx.weak_entity();
 
                 h_flex()
                     .id(SharedString::from(format!("exp-ds-{ix}")))
@@ -441,6 +493,74 @@ impl ExplorerPanel {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_ds(ds_id, cx);
                     }))
+                    .context_menu(move |menu, _, _| {
+                        let cfg_con = cfg_menu.clone();
+                        let cfg_ref = cfg_menu.clone();
+                        let cfg_ed = cfg_menu.clone();
+                        let cb_con = on_new_console.clone();
+                        let cb_ref = on_refresh_m.clone();
+                        let cb_ed = on_edit_m.clone();
+                        let cb_disc = on_disconnect.clone();
+                        let cb_del = on_delete_m.clone();
+                        let w_collapse = weak_self.clone();
+                        menu.label(cfg_menu.name.clone())
+                            .item(
+                                PopupMenuItem::new("New SQL Console")
+                                    .icon(Icon::empty().path("icons/square-terminal.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_con {
+                                            cb(cfg_con.clone(), None, window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Refresh Catalog")
+                                    .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_ref {
+                                            cb(cfg_ref.clone(), window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Connection Properties…")
+                                    .icon(Icon::empty().path("icons/settings.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_ed {
+                                            cb(scope, cfg_ed.clone(), window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Collapse All")
+                                    .icon(Icon::empty().path("icons/chevrons-down-up.svg"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ =
+                                            w_collapse.update(cx, |this, cx| this.collapse_all(cx));
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Disconnect")
+                                    .icon(Icon::empty().path("icons/close.svg"))
+                                    .disabled(!connected)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_disc {
+                                            cb(ds_id, window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Remove Data Source")
+                                    .icon(Icon::empty().path("icons/delete.svg"))
+                                    .danger()
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_del {
+                                            cb(ds_id, window, cx);
+                                        }
+                                    }),
+                            )
+                    })
                     .child(Icon::empty().path(chevron).xsmall().text_color(muted))
                     .child(
                         div()
@@ -529,6 +649,7 @@ impl ExplorerPanel {
             }
             ExplorerRow::Schema {
                 ds_id,
+                config,
                 schema_name,
                 depth,
                 expanded,
@@ -541,7 +662,14 @@ impl ExplorerPanel {
                 };
                 let sc = schema_name.clone();
                 let sc_forget = schema_name.clone();
+                let sc_menu = schema_name.clone();
+                let cfg_menu = (*config).clone();
                 let on_forget = self.callbacks.on_forget_schema.clone();
+                let on_forget_m = on_forget.clone();
+                let on_new_con = self.callbacks.on_new_console.clone();
+                let on_refresh = self.callbacks.on_refresh_ds.clone();
+                let weak_self = cx.weak_entity();
+
                 h_flex()
                     .id(SharedString::from(format!("exp-schema-{ix}")))
                     .h(px(26.0))
@@ -555,6 +683,63 @@ impl ExplorerPanel {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_schema(ds_id, &sc, cx);
                     }))
+                    .context_menu(move |menu, _, _| {
+                        let cfg_con = cfg_menu.clone();
+                        let cfg_ref = cfg_menu.clone();
+                        let sc_con = sc_menu.clone();
+                        let sc_copy = sc_menu.clone();
+                        let sc_fg = sc_menu.clone();
+                        let cb_con = on_new_con.clone();
+                        let cb_ref = on_refresh.clone();
+                        let cb_fg = on_forget_m.clone();
+                        let w_collapse = weak_self.clone();
+                        menu.label(sc_menu.clone())
+                            .item(
+                                PopupMenuItem::new("New SQL Console")
+                                    .icon(Icon::empty().path("icons/square-terminal.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_con {
+                                            cb(cfg_con.clone(), Some(sc_con.clone()), window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Refresh Catalog")
+                                    .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_ref {
+                                            cb(cfg_ref.clone(), window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Copy Schema Name")
+                                    .icon(Icon::empty().path("icons/copy.svg"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            sc_copy.clone(),
+                                        ));
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Collapse All")
+                                    .icon(Icon::empty().path("icons/chevrons-down-up.svg"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ =
+                                            w_collapse.update(cx, |this, cx| this.collapse_all(cx));
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Forget Cached Schema")
+                                    .icon(Icon::empty().path("icons/eye-off.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_fg {
+                                            cb(ds_id, sc_fg.clone(), window, cx);
+                                        }
+                                    }),
+                            )
+                    })
                     .child(Icon::empty().path(chevron).xsmall().text_color(muted))
                     .child(
                         Icon::empty()
@@ -597,10 +782,18 @@ impl ExplorerPanel {
                     object.kind,
                     ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView
                 );
+                let is_table = matches!(object.kind, ObjectKind::Table);
                 let selected = self.selected_object_id == Some(oid);
+                let obj_name_copy = object.name.clone();
+                let qualified_name = format!("{}.{}", object.schema_name, object.name);
                 let on_doc = self.callbacks.on_quick_doc.clone();
                 let on_data = self.callbacks.on_jump_to_data.clone();
                 let on_select = self.callbacks.on_select_object.clone();
+                let on_gen_sel = self.callbacks.on_generate_select.clone();
+                let on_mod_tbl = self.callbacks.on_modify_table.clone();
+                let on_data_dbl = on_data.clone();
+                let on_data_m = on_data.clone();
+                let on_doc_m = on_doc.clone();
 
                 h_flex()
                     .id(SharedString::from(format!("exp-obj-{ix}")))
@@ -613,13 +806,86 @@ impl ExplorerPanel {
                     .cursor_pointer()
                     .when(selected, |s| s.bg(hover_bg))
                     .hover(|s| s.bg(hover_bg))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                         this.selected_object_id = Some(oid);
                         if let Some(cb) = &on_select {
                             cb(oid, cx);
                         }
+                        if is_data_obj
+                            && ev.click_count() >= 2
+                            && let Some(cb) = &on_data_dbl
+                        {
+                            cb(oid, window, cx);
+                        }
                         cx.notify();
                     }))
+                    .context_menu(move |menu, _, _| {
+                        let cb_data = on_data_m.clone();
+                        let cb_sel = on_gen_sel.clone();
+                        let cb_doc = on_doc_m.clone();
+                        let cb_mod = on_mod_tbl.clone();
+                        let name_copy = obj_name_copy.clone();
+                        let qname_copy = qualified_name.clone();
+                        menu.label(qualified_name.clone())
+                            .when(is_data_obj, |m| {
+                                m.item(
+                                    PopupMenuItem::new("View Data (Open Grid)")
+                                        .icon(Icon::empty().path("icons/play.svg"))
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(cb) = &cb_data {
+                                                cb(oid, window, cx);
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Generate SELECT Query")
+                                        .icon(Icon::empty().path("icons/square-terminal.svg"))
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(cb) = &cb_sel {
+                                                cb(oid, window, cx);
+                                            }
+                                        }),
+                                )
+                            })
+                            .item(
+                                PopupMenuItem::new("Quick Documentation / DDL (⌃J)")
+                                    .icon(Icon::empty().path("icons/info.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_doc {
+                                            cb(oid, window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Copy Name")
+                                    .icon(Icon::empty().path("icons/copy.svg"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            name_copy.clone(),
+                                        ));
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Copy Qualified Name")
+                                    .icon(Icon::empty().path("icons/copy.svg"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            qname_copy.clone(),
+                                        ));
+                                    }),
+                            )
+                            .when(is_table, |m| {
+                                m.separator().item(
+                                    PopupMenuItem::new("Modify Table / DDL…")
+                                        .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(cb) = &cb_mod {
+                                                cb(oid, window, cx);
+                                            }
+                                        }),
+                                )
+                            })
+                    })
                     .child(Icon::empty().path(icon_path).xsmall().text_color(muted))
                     .child(
                         div()
@@ -842,6 +1108,18 @@ impl Render for ExplorerPanel {
                         div()
                             .flex_1()
                             .child(Input::new(&self.filter_input).xsmall()),
+                    )
+                    .child(
+                        Button::new("exp-tb-collapse")
+                            .outline()
+                            .xsmall()
+                            .border_1()
+                            .border_color(ink)
+                            .icon(Icon::empty().path("icons/chevrons-down-up.svg"))
+                            .tooltip("Collapse All")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.collapse_all(cx);
+                            })),
                     )
                     .child(
                         Button::new("exp-tb-add")
