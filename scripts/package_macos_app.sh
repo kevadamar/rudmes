@@ -63,7 +63,8 @@ cat > "${CONTENTS}/Info.plist" << EOF
 EOF
 
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --sign - --options runtime "${BUNDLE_DIR}" || true
+  SIGN_ID="${RUDMES_CODESIGN_IDENTITY:--}"
+  codesign --force --sign "${SIGN_ID}" --options runtime "${BUNDLE_DIR}" || true
 fi
 
 echo "Packaged ${BUNDLE_DIR} ($(du -sh "${BUNDLE_DIR}" | awk '{print $1}'))"

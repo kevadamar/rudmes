@@ -7628,6 +7628,8 @@ dependencies = [
 name = "rudmes-crypto"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "keyring",
  "parking_lot 0.13.0",
  "rudmes-core",
@@ -7635,6 +7637,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pemfile",
  "rustls-pki-types",
+ "serde_json",
  "tempfile",
  "tracing",
  "zeroize",

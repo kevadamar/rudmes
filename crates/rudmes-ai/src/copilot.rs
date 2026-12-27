@@ -93,6 +93,7 @@ pub struct CopilotManager {
 struct CopilotInner {
     config: CopilotConfig,
     state: CopilotState,
+    signed_in_user: Option<String>,
     last_activity: Option<Instant>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -160,7 +161,8 @@ impl CopilotInner {
         self.write_frame(frame)?;
 
         // Bound skipped server notifications so a misbehaving server can never spin forever.
-        for _ in 0..96 {
+        // `@github/copilot-language-server` emits ~40+ status/policy/log notifications on warm-up.
+        for _ in 0..512 {
             let body = {
                 let Some(stdout) = self.stdout.as_mut() else {
                     return Err(AppError::new(
@@ -292,6 +294,12 @@ impl CopilotInner {
 
         let initialized = CopilotManager::build_initialized_notification();
         self.write_frame(&initialized)?;
+        let did_cfg = encode_lsp_frame(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeConfiguration",
+            "params": { "settings": {} }
+        }));
+        self.write_frame(&did_cfg)?;
 
         self.state = CopilotState::Running;
         self.last_activity = Some(Instant::now());
@@ -335,6 +343,7 @@ impl CopilotManager {
             inner: Arc::new(Mutex::new(CopilotInner {
                 config,
                 state,
+                signed_in_user: None,
                 last_activity: None,
                 child: None,
                 stdin: None,
@@ -348,6 +357,12 @@ impl CopilotManager {
     #[must_use]
     pub fn state(&self) -> CopilotState {
         self.inner.lock().state
+    }
+
+    /// Returns the last verified GitHub username from this session without spawning any subprocess.
+    #[must_use]
+    pub fn cached_signed_in_user(&self) -> Option<String> {
+        self.inner.lock().signed_in_user.clone()
     }
 
     /// Updates live configuration (terminating subprocess cleanly if disabled or binary changed).
@@ -427,7 +442,13 @@ impl CopilotManager {
             "params": { "options": { "localChecksOnly": false } }
         }));
         let resp = g.request_matching(req_id, &frame)?;
-        Ok(Self::parse_auth_status_response(&resp))
+        let status = Self::parse_auth_status_response(&resp);
+        match &status {
+            CopilotAuthStatus::SignedIn { user } => g.signed_in_user = Some(user.clone()),
+            CopilotAuthStatus::NotSignedIn => g.signed_in_user = None,
+            CopilotAuthStatus::Error(_) => {}
+        }
+        Ok(status)
     }
 
     /// Initiates GitHub OAuth Device Flow (`signInInitiate` / `signIn`).
@@ -468,6 +489,7 @@ impl CopilotManager {
             return Ok(SignInInitiateOutcome::DeviceFlow(flow));
         }
         if let CopilotAuthStatus::SignedIn { user } = Self::parse_auth_status_response(&resp) {
+            g.signed_in_user = Some(user.clone());
             return Ok(SignInInitiateOutcome::AlreadySignedIn { user });
         }
 
@@ -499,12 +521,17 @@ impl CopilotManager {
             drop(g);
             return self.check_auth_status();
         }
-        Ok(Self::parse_auth_status_response(&resp))
+        let status = Self::parse_auth_status_response(&resp);
+        if let CopilotAuthStatus::SignedIn { user } = &status {
+            g.signed_in_user = Some(user.clone());
+        }
+        Ok(status)
     }
 
     /// Signs out the current GitHub Copilot session cleanly.
     pub fn sign_out(&self) -> Result<()> {
         let mut g = self.inner.lock();
+        g.signed_in_user = None;
         if g.state != CopilotState::Running {
             return Ok(());
         }
@@ -537,8 +564,13 @@ impl CopilotManager {
         g.sync_document_locked(&uri, "sql", sql)?;
 
         let req_id = g.allocate_id();
-        let frame =
-            Self::build_inline_completion_frame(req_id, &uri, Position::new(line, character));
+        let doc_ver = g.open_docs.get(uri.as_str()).copied().unwrap_or(1);
+        let frame = Self::build_inline_completion_frame_with_version(
+            req_id,
+            &uri,
+            doc_ver,
+            Position::new(line, character),
+        );
         let mut resp = g.request_matching(req_id, &frame)?;
 
         // Fallback to legacy `getCompletions` if the installed server precedes LSP 3.18 inlineCompletion.
@@ -590,7 +622,8 @@ impl CopilotManager {
         self.request_inline_completion_for_text(uri_str, "", line, character)
     }
 
-    /// Encodes an LSP `initialize` JSON-RPC frame.
+    /// Encodes an LSP `initialize` JSON-RPC frame including `editorInfo` and
+    /// `editorPluginInfo` required by `@github/copilot-language-server`.
     #[must_use]
     pub fn build_initialize_frame(request_id: u64) -> String {
         encode_lsp_frame(&serde_json::json!({
@@ -600,6 +633,16 @@ impl CopilotManager {
             "params": {
                 "processId": std::process::id(),
                 "clientInfo": { "name": "rudmes", "version": env!("CARGO_PKG_VERSION") },
+                "initializationOptions": {
+                    "editorInfo": {
+                        "name": "rudmes",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "editorPluginInfo": {
+                        "name": "rudmes-copilot",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                },
                 "capabilities": {
                     "textDocument": {
                         "inlineCompletion": { "dynamicRegistration": false }
@@ -676,14 +719,33 @@ impl CopilotManager {
         doc_uri: &Uri,
         position: Position,
     ) -> String {
+        Self::build_inline_completion_frame_with_version(request_id, doc_uri, 1, position)
+    }
+
+    /// Encodes one LSP `textDocument/inlineCompletion` frame with explicit document version
+    /// and formatting options required by `@github/copilot-language-server`.
+    #[must_use]
+    pub fn build_inline_completion_frame_with_version(
+        request_id: u64,
+        doc_uri: &Uri,
+        version: i32,
+        position: Position,
+    ) -> String {
         encode_lsp_frame(&serde_json::json!({
             "jsonrpc": "2.0",
             "id": request_id,
             "method": "textDocument/inlineCompletion",
             "params": {
-                "textDocument": { "uri": doc_uri.as_str() },
+                "textDocument": {
+                    "uri": doc_uri.as_str(),
+                    "version": version
+                },
                 "position": position,
-                "context": { "triggerKind": 2 }
+                "context": { "triggerKind": 2 },
+                "formattingOptions": {
+                    "tabSize": 2,
+                    "insertSpaces": true
+                }
             }
         }))
     }
@@ -767,9 +829,152 @@ impl CopilotManager {
     }
 }
 
-/// Builds an augmented `PATH` including common Homebrew, npm, Volta, fnm, NVM,
-/// and user-local bin directories so macOS `.app` bundles (which inherit minimal
-/// launchd `PATH`) can resolve both `copilot-language-server` and `node`.
+/// Synchronous filesystem detection result for the Copilot LSP server (0 MB RAM, no spawn).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopilotBinaryStatus {
+    pub resolved_path: Option<PathBuf>,
+    pub is_managed: bool,
+}
+
+impl CopilotBinaryStatus {
+    /// Returns a compact human-readable location label (`"managed server"` or `"~/..."`).
+    #[must_use]
+    pub fn display_label(&self) -> Option<String> {
+        let p = self.resolved_path.as_ref()?;
+        if self.is_managed {
+            return Some("managed server".to_string());
+        }
+        if let Some(home) = dirs::home_dir()
+            && let Ok(rel) = p.strip_prefix(&home)
+        {
+            return Some(format!("~/{}", rel.display()));
+        }
+        Some(p.display().to_string())
+    }
+}
+
+/// Returns the app-managed Copilot server directory (`~/.local/share/rudmes/copilot`).
+#[must_use]
+pub fn default_managed_copilot_dir() -> Option<PathBuf> {
+    rudmes_storage::default_data_dir()
+        .ok()
+        .map(|d| d.join("copilot"))
+}
+
+/// Returns the expected `copilot-language-server` executable path inside `target_dir`.
+#[must_use]
+pub fn managed_copilot_binary_path(target_dir: &Path) -> PathBuf {
+    let bin = if cfg!(windows) {
+        "copilot-language-server.cmd"
+    } else {
+        "copilot-language-server"
+    };
+    target_dir.join("node_modules").join(".bin").join(bin)
+}
+
+/// Performs a lightweight filesystem check (zero subprocesses, 0 MB RAM) to see whether
+/// the configured Copilot server binary is installed either in Rudmes's managed directory
+/// or on the user's augmented `PATH`.
+#[must_use]
+pub fn detect_copilot_binary(configured: &str) -> CopilotBinaryStatus {
+    let trimmed = configured.trim();
+    let effective = if trimmed.is_empty() {
+        "copilot-language-server"
+    } else {
+        trimmed
+    };
+    let managed_bin = default_managed_copilot_dir().map(|d| managed_copilot_binary_path(&d));
+    let (resolved, _) = resolve_copilot_binary(effective);
+    if is_executable_file(&resolved) {
+        let is_managed = managed_bin
+            .as_ref()
+            .is_some_and(|m| m == &resolved || resolved.starts_with(m.parent().unwrap_or(m)));
+        CopilotBinaryStatus {
+            resolved_path: Some(resolved),
+            is_managed,
+        }
+    } else {
+        CopilotBinaryStatus {
+            resolved_path: None,
+            is_managed: false,
+        }
+    }
+}
+
+/// Installs or updates `@github/copilot-language-server` privately into `target_dir`
+/// using `npm install --prefix` via direct `Command::args` (never `sh -c`).
+///
+/// Mirrors DataGrip's bundled Copilot server provisioning so users never need to open
+/// a terminal or run global `npm install -g`.
+pub fn install_copilot_server(target_dir: &Path) -> Result<PathBuf> {
+    rudmes_storage::ensure_secure_dir(target_dir)?;
+
+    let (npm_bin, augmented_path) = resolve_copilot_binary("npm");
+    if !is_executable_file(&npm_bin) {
+        return Err(AppError::config(
+            "Node.js (`npm`) was not found on this machine",
+        )
+        .with_remediation(
+            "Install Node.js LTS from https://nodejs.org (or `brew install node` on macOS), then click Install Server again.",
+        ));
+    }
+
+    let prefix = target_dir.to_string_lossy().into_owned();
+    let mut cmd = Command::new(&npm_bin);
+    cmd.args([
+        "install",
+        "--prefix",
+        &prefix,
+        "--no-audit",
+        "--no-fund",
+        "@github/copilot-language-server@latest",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    if !augmented_path.is_empty() {
+        cmd.env("PATH", &augmented_path);
+    }
+
+    let output = cmd.output().map_err(|e| {
+        AppError::new(
+            ErrorCode::Connection,
+            format!("Failed to launch npm ({}): {e}", npm_bin.display()),
+        )
+        .with_remediation("Ensure Node.js / npm is installed and executable.")
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("npm install returned non-zero exit status")
+            .trim();
+        return Err(AppError::new(
+            ErrorCode::Connection,
+            format!("Copilot server install failed: {detail}"),
+        )
+        .with_remediation("Verify internet access and Node.js >= 20, then retry."));
+    }
+
+    let installed = managed_copilot_binary_path(target_dir);
+    if !is_executable_file(&installed) {
+        return Err(AppError::new(
+            ErrorCode::Internal,
+            format!(
+                "npm completed but Copilot binary was not found at {}",
+                installed.display()
+            ),
+        ));
+    }
+    Ok(installed)
+}
+
+/// Builds an augmented `PATH` including Rudmes's managed Copilot bin directory plus common
+/// Homebrew, npm, Volta, fnm, NVM, and user-local bin directories so macOS `.app` bundles
+/// (which inherit minimal launchd `PATH`) can resolve both `copilot-language-server` and `node`.
 #[must_use]
 pub fn resolve_copilot_binary(configured: &str) -> (PathBuf, String) {
     let trimmed = configured.trim();
@@ -828,6 +1033,14 @@ fn common_cli_bin_dirs() -> Vec<PathBuf> {
             dirs_out.push(p);
         }
     };
+
+    // Prioritize Rudmes's app-managed Copilot server install when present.
+    if let Some(managed_dir) = default_managed_copilot_dir() {
+        let managed_bin_dir = managed_dir.join("node_modules").join(".bin");
+        if managed_bin_dir.is_dir() {
+            push_unique(managed_bin_dir);
+        }
+    }
 
     if let Some(existing) = std::env::var_os("PATH") {
         for p in std::env::split_paths(&existing) {
@@ -1019,5 +1232,16 @@ mod tests {
 
         let (_bin, path) = resolve_copilot_binary("copilot-language-server");
         assert!(!path.is_empty());
+
+        let tmp = std::env::temp_dir().join("rudmes-copilot-path-check");
+        let managed = managed_copilot_binary_path(&tmp);
+        assert!(
+            managed
+                .to_string_lossy()
+                .contains("copilot-language-server")
+        );
+        let missing = detect_copilot_binary("/nonexistent/path/to/copilot-language-server");
+        assert!(missing.resolved_path.is_none());
+        assert!(!missing.is_managed);
     }
 }

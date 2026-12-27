@@ -49,11 +49,11 @@ pub enum AiBackendKind {
 
 impl AiBackendKind {
     pub const ALL: [Self; 5] = [
+        Self::CopilotLsp,
         Self::Ollama,
         Self::OpenAi,
         Self::Anthropic,
         Self::Gemini,
-        Self::CopilotLsp,
     ];
 
     #[must_use]
@@ -111,6 +111,10 @@ pub struct AiSettingsConfig {
     pub copilot_binary: String,
     pub copilot_idle_mins: u64,
     pub allow_row_data: bool,
+    /// Non-secret indicator tracking whether an API key was saved to OS Keychain
+    /// (avoids touching macOS Keychain merely when opening Settings).
+    #[serde(default)]
+    pub has_saved_api_key: bool,
 }
 
 impl Default for AiSettingsConfig {
@@ -124,6 +128,7 @@ impl Default for AiSettingsConfig {
             copilot_binary: "copilot-language-server".to_string(),
             copilot_idle_mins: 15,
             allow_row_data: false,
+            has_saved_api_key: false,
         }
     }
 }
@@ -156,11 +161,12 @@ pub struct CopilotDeviceCodeInfo {
     pub expires_in_secs: u64,
 }
 
-/// Live GitHub Copilot authentication state rendered inside Settings → AI & Copilot.
+/// Live GitHub Copilot authentication & server state rendered inside Settings → AI & Copilot.
 #[derive(Debug, Clone)]
 pub struct CopilotAuthUiState {
     pub status_text: String,
     pub signed_in_user: Option<String>,
+    pub server_detected: bool,
     pub device_flow: Option<CopilotDeviceCodeInfo>,
     pub busy: bool,
 }
@@ -168,14 +174,20 @@ pub struct CopilotAuthUiState {
 impl Default for CopilotAuthUiState {
     fn default() -> Self {
         Self {
-            status_text: "Idle (0 MB) — click Check Status or Sign in with GitHub".to_string(),
+            status_text: "Idle (0 MB) — click Check Status or Sign in to GitHub".to_string(),
             signed_in_user: None,
+            server_detected: false,
             device_flow: None,
             busy: false,
         }
     }
 }
 
+/// Synchronous local probe returning `(detected_binary_label, cached_signed_in_user)`.
+/// Must perform zero network I/O and spawn zero subprocesses (0 MB overhead).
+pub type CopilotProbeHook = Arc<dyn Fn(&str) -> (Option<String>, Option<String>) + Send + Sync>;
+pub type CopilotInstallServerHook =
+    Arc<dyn Fn(Arc<RwLock<CopilotAuthUiState>>, &mut Window, &mut App) + Send + Sync>;
 pub type CopilotCheckStatusHook =
     Arc<dyn Fn(String, Arc<RwLock<CopilotAuthUiState>>, &mut Window, &mut App) + Send + Sync>;
 pub type CopilotSignInStartHook =
@@ -186,9 +198,12 @@ pub type CopilotSignInConfirmHook = Arc<
 pub type CopilotSignOutHook =
     Arc<dyn Fn(Arc<RwLock<CopilotAuthUiState>>, &mut Window, &mut App) + Send + Sync>;
 
-/// Interactive GitHub Copilot LSP OAuth Device Flow callbacks injected from `rudmes-app`.
+/// Interactive GitHub Copilot LSP OAuth Device Flow & 1-click server installer callbacks
+/// injected from `rudmes-app`.
 #[derive(Clone, Default)]
 pub struct CopilotAuthCallbacks {
+    pub probe_local: Option<CopilotProbeHook>,
+    pub install_server: Option<CopilotInstallServerHook>,
     pub check_status: Option<CopilotCheckStatusHook>,
     pub sign_in_start: Option<CopilotSignInStartHook>,
     pub sign_in_confirm: Option<CopilotSignInConfirmHook>,
@@ -219,7 +234,30 @@ pub fn open_settings_dialog(
     let active_tab = Rc::new(Cell::new(initial_tab));
     let selected_preset = Rc::new(Cell::new(current_preset));
     let ai_state = Arc::new(RwLock::new(initial_ai.clone()));
-    let copilot_ui = Arc::new(RwLock::new(CopilotAuthUiState::default()));
+    let initial_copilot_ui = if let Some(probe) = &copilot_auth.probe_local {
+        let (bin_label, cached_user) = probe(&initial_ai.copilot_binary);
+        let server_detected = bin_label.is_some();
+        let status_text = match (&cached_user, &bin_label) {
+            (Some(user), _) => format!("Signed in to GitHub Copilot as @{user}"),
+            (None, Some(path_desc)) => {
+                format!("Server ready ({path_desc}) — click Sign in to GitHub or Check Status")
+            }
+            (None, None) => {
+                "Copilot server not installed — click Install Server (1-click, no Terminal)"
+                    .to_string()
+            }
+        };
+        CopilotAuthUiState {
+            status_text,
+            signed_in_user: cached_user,
+            server_detected,
+            device_flow: None,
+            busy: false,
+        }
+    } else {
+        CopilotAuthUiState::default()
+    };
+    let copilot_ui = Arc::new(RwLock::new(initial_copilot_ui));
     let key_present = Rc::new(Cell::new(has_saved_api_key));
     let clear_key_flag = Rc::new(Cell::new(false));
 
@@ -641,10 +679,12 @@ pub fn open_settings_dialog(
                     })
                     .when(is_copilot, |d| {
                         let copilot_snap = copilot_ui.read().clone();
+                        let auth_install = copilot_auth.install_server.clone();
                         let auth_check = copilot_auth.check_status.clone();
                         let auth_start = copilot_auth.sign_in_start.clone();
                         let auth_confirm = copilot_auth.sign_in_confirm.clone();
                         let auth_out = copilot_auth.sign_out.clone();
+                        let ui_install = copilot_ui.clone();
                         let ui_check = copilot_ui.clone();
                         let ui_start = copilot_ui.clone();
                         let ui_confirm = copilot_ui.clone();
@@ -653,52 +693,22 @@ pub fn open_settings_dialog(
                         let bin_start = copilot_bin_in.clone();
                         let bin_confirm = copilot_bin_in.clone();
 
+                        let status_dot_color = if copilot_snap.signed_in_user.is_some() {
+                            hex_to_hsla(if is_dark { "#4ADE80" } else { "#15803D" })
+                        } else if copilot_snap.server_detected {
+                            hex_to_hsla(if is_dark { "#38BDF8" } else { "#0369A1" })
+                        } else {
+                            hex_to_hsla(if is_dark { "#FBBF24" } else { "#B45309" })
+                        };
+
                         d.child(
                             v_flex()
-                                .gap_2()
+                                .gap_2p5()
                                 .p_2p5()
                                 .rounded(px(4.0))
                                 .border_1()
                                 .border_color(ink)
                                 .bg(theme.sidebar)
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .w(px(110.0))
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("LSP Binary"),
-                                        )
-                                        .child(
-                                            div().flex_1().child(Input::new(&copilot_bin_in).xsmall()),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .w(px(110.0))
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Idle Shutdown (m)"),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(90.0))
-                                                .child(Input::new(&copilot_idle_in).xsmall()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Auto-reaps subprocess after inactivity"),
-                                        ),
-                                )
                                 .child(
                                     v_flex()
                                         .gap_2()
@@ -708,12 +718,28 @@ pub fn open_settings_dialog(
                                         .border_color(ink)
                                         .bg(tint)
                                         .child(
-                                            div()
-                                                .w_full()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .child(copilot_snap.status_text.clone()),
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .w(px(8.0))
+                                                        .h(px(8.0))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(ink)
+                                                        .bg(status_dot_color)
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme.foreground)
+                                                        .child(copilot_snap.status_text.clone()),
+                                                ),
                                         )
                                         .child(
                                             h_flex()
@@ -722,7 +748,14 @@ pub fn open_settings_dialog(
                                                 .items_center()
                                                 .child(
                                                     Button::new("cop-signin")
-                                                        .primary()
+                                                        .when(
+                                                            copilot_snap.signed_in_user.is_none(),
+                                                            |b| b.primary(),
+                                                        )
+                                                        .when(
+                                                            copilot_snap.signed_in_user.is_some(),
+                                                            |b| b.outline(),
+                                                        )
                                                         .xsmall()
                                                         .border_1()
                                                         .border_color(ink)
@@ -730,7 +763,11 @@ pub fn open_settings_dialog(
                                                             copilot_snap.busy
                                                                 || auth_start.is_none(),
                                                         )
-                                                        .label("Sign in with GitHub")
+                                                        .label(if copilot_snap.signed_in_user.is_some() {
+                                                            "Switch Account"
+                                                        } else {
+                                                            "Sign in to GitHub"
+                                                        })
                                                         .on_click(move |_, window, cx| {
                                                             let bin = bin_start
                                                                 .read(cx)
@@ -753,6 +790,7 @@ pub fn open_settings_dialog(
                                                         .xsmall()
                                                         .border_1()
                                                         .border_color(ink)
+                                                        .icon(Icon::empty().path("icons/refresh-cw.svg"))
                                                         .disabled(
                                                             copilot_snap.busy
                                                                 || auth_check.is_none(),
@@ -775,23 +813,38 @@ pub fn open_settings_dialog(
                                                         }),
                                                 )
                                                 .child(
-                                                    Button::new("cop-copy-install")
-                                                        .outline()
+                                                    Button::new("cop-install-server")
+                                                        .when(
+                                                            !copilot_snap.server_detected,
+                                                            |b| b.primary(),
+                                                        )
+                                                        .when(
+                                                            copilot_snap.server_detected,
+                                                            |b| b.outline(),
+                                                        )
                                                         .xsmall()
                                                         .border_1()
                                                         .border_color(ink)
-                                                        .icon(Icon::empty().path("icons/copy.svg"))
-                                                        .label("Copy Install Cmd")
-                                                        .tooltip(
-                                                            "Copy `npm install -g @github/copilot-language-server`",
+                                                        .disabled(
+                                                            copilot_snap.busy
+                                                                || auth_install.is_none(),
                                                         )
-                                                        .on_click(|_, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    "npm install -g @github/copilot-language-server"
-                                                                        .to_string(),
-                                                                ),
-                                                            );
+                                                        .label(if copilot_snap.server_detected {
+                                                            "Update Server"
+                                                        } else {
+                                                            "Install Server"
+                                                        })
+                                                        .tooltip(
+                                                            "Installs `@github/copilot-language-server` privately into ~/.local/share/rudmes/copilot (no Terminal needed)",
+                                                        )
+                                                        .on_click(move |_, window, cx| {
+                                                            if let Some(cb) = &auth_install {
+                                                                cb(
+                                                                    ui_install.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
                                                         }),
                                                 )
                                                 .when(
@@ -926,50 +979,159 @@ pub fn open_settings_dialog(
                                             )
                                         }),
                                 )
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                    "Requires `@github/copilot-language-server` (`npm i -g @github/copilot-language-server`). Spawns lazily on first completion and auto-kills when idle.",
-                                )),
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(110.0))
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("LSP Binary"),
+                                        )
+                                        .child(
+                                            div().flex_1().child(Input::new(&copilot_bin_in).xsmall()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(110.0))
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Idle Shutdown (m)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(80.0))
+                                                .child(Input::new(&copilot_idle_in).xsmall()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Auto-reaps Node LSP back to 0 MB RAM when idle"),
+                                        ),
+                                ),
                         )
                     })
                     .child(
-                        h_flex()
+                        v_flex()
                             .gap_2()
-                            .items_center()
-                            .justify_between()
+                            .p_2p5()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(ink)
+                            .bg(theme.sidebar)
                             .child(
-                                Button::new("ai-toggle-ghost")
-                                    .outline()
-                                    .xsmall()
-                                    .border_1()
-                                    .border_color(ink)
-                                    .label(if ai_cfg.inline_ghost_text {
-                                        "Inline Ghost-Text: ON"
-                                    } else {
-                                        "Inline Ghost-Text: OFF"
-                                    })
-                                    .on_click(move |_, window, _| {
-                                        let mut g = st_ghost.write();
-                                        g.inline_ghost_text = !g.inline_ghost_text;
-                                        window.refresh();
-                                    }),
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Completions & Context Privacy"),
                             )
                             .child(
-                                Button::new("ai-toggle-privacy")
-                                    .outline()
-                                    .xsmall()
-                                    .border_1()
-                                    .border_color(ink)
-                                    .label(if ai_cfg.allow_row_data {
-                                        "Privacy: Row Data Allowed"
-                                    } else {
-                                        "Privacy: Schema-Only (DDL)"
-                                    })
-                                    .tooltip("Default Schema-Only guard prevents sending table rows to AI providers")
-                                    .on_click(move |_, window, _| {
-                                        let mut g = st_privacy.write();
-                                        g.allow_row_data = !g.allow_row_data;
-                                        window.refresh();
-                                    }),
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .child("Automatically show inline completions"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Ghost-text at caret while typing SQL (Tab accept · Esc dismiss)"),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("ai-toggle-ghost")
+                                            .when(ai_cfg.inline_ghost_text, |b| b.primary())
+                                            .when(!ai_cfg.inline_ghost_text, |b| b.outline())
+                                            .xsmall()
+                                            .border_1()
+                                            .border_color(ink)
+                                            .label(if ai_cfg.inline_ghost_text {
+                                                "ON"
+                                            } else {
+                                                "OFF"
+                                            })
+                                            .on_click(move |_, window, _| {
+                                                let mut g = st_ghost.write();
+                                                g.inline_ghost_text = !g.inline_ghost_text;
+                                                window.refresh();
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .child("Schema-only privacy guard"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Sends only table/column DDL to AI; never sends table rows by default"),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("ai-toggle-privacy")
+                                            .outline()
+                                            .xsmall()
+                                            .border_1()
+                                            .border_color(ink)
+                                            .label(if ai_cfg.allow_row_data {
+                                                "Rows Allowed"
+                                            } else {
+                                                "Schema-Only"
+                                            })
+                                            .tooltip("Default Schema-Only guard prevents sending table rows to AI providers")
+                                            .on_click(move |_, window, _| {
+                                                let mut g = st_privacy.write();
+                                                g.allow_row_data = !g.allow_row_data;
+                                                window.refresh();
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Tab Accept · Esc Dismiss · ⌘I Inline AI Prompt · Ctrl+Space Schema Autocomplete"),
                             ),
                     )
                     .child(
@@ -1104,7 +1266,7 @@ mod tests {
         assert!(!cfg.allow_row_data);
         assert_eq!(cfg.backend, AiBackendKind::Ollama);
         let json = serde_json::to_string(&cfg).unwrap();
-        assert!(!json.contains("api_key"));
         assert!(!json.contains("secret"));
+        assert!(!cfg.has_saved_api_key);
     }
 }

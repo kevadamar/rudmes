@@ -1834,9 +1834,9 @@ impl WorkspaceShell {
         } else {
             ThemePreset::Light
         };
-        let has_key = (self.hooks.has_ai_api_key)();
-        let ai_available = self.hooks.ai_prompt.is_some();
         let initial_ai = self.ai_settings.read().clone();
+        let has_key = initial_ai.has_saved_api_key;
+        let ai_available = self.hooks.ai_prompt.is_some();
         let copilot_auth = self.hooks.copilot_auth.clone();
         let weak = cx.weak_entity();
         open_settings_dialog(

@@ -15,7 +15,7 @@ use gpui::{
 use gpui_component::theme::ThemeMode;
 use gpui_component::{Root, TitleBar};
 use rudmes_core::{DataSourceConfig, DialectId};
-use rudmes_crypto::{KeychainStore, SecretStore, default_secret_key_id};
+use rudmes_crypto::{EncryptedVaultStore, KeychainStore, SecretStore, default_secret_key_id};
 use rudmes_driver::{ConnectionManager, DriverRegistry, SessionState, parse_connection_url};
 use rudmes_driver_mysql::MySqlDriver;
 use rudmes_driver_postgres::PostgresDriver;
@@ -228,13 +228,16 @@ fn build_ai_prompt_hook(
                     let full_prompt = rudmes_ai::build_sql_prompt(sql_mode, &ddl, &prompt);
 
                     if saved.backend == AiBackendKind::CopilotLsp {
-                        let prompt_doc = format!("-- {prompt}\n");
-                        let line = prompt_doc.lines().count().saturating_sub(1) as u32;
+                        let prompt_doc = if ddl.is_empty() {
+                            format!("-- {prompt}\n")
+                        } else {
+                            format!("-- {prompt}\n\n\n/* Schema (DDL only):\n{ddl}\n*/\n")
+                        };
                         let res = tokio::task::spawn_blocking(move || {
                             copilot.request_inline_completion_for_text(
                                 "file:///rudmes_prompt.sql",
                                 &prompt_doc,
-                                line,
+                                1,
                                 0,
                             )
                         })
@@ -300,25 +303,6 @@ fn build_inline_completion_hook(
                     return Ok(None);
                 }
 
-                if saved.backend == AiBackendKind::CopilotLsp {
-                    let uri = format!("file:///rudmes/{}.sql", req.tab_id);
-                    let sql = req.sql;
-                    let line = req.line;
-                    let character = req.character;
-                    let res = tokio::task::spawn_blocking(move || {
-                        copilot.request_inline_completion_for_text(&uri, &sql, line, character)
-                    })
-                    .await;
-                    return match res {
-                        Ok(Ok(opt)) => Ok(opt),
-                        Ok(Err(err)) => {
-                            tracing::debug!(error = %err, "copilot inline completion skipped");
-                            Ok(None)
-                        }
-                        Err(_) => Ok(None),
-                    };
-                }
-
                 let ddl = catalog
                     .as_ref()
                     .and_then(|cat| {
@@ -332,6 +316,36 @@ fn build_inline_completion_hook(
                         ))
                     })
                     .unwrap_or_default();
+
+                if saved.backend == AiBackendKind::CopilotLsp {
+                    let uri = format!("file:///rudmes/{}.sql", req.tab_id);
+                    // Append schema DDL below the active SQL so caret `(line, character)` stays unchanged
+                    // while giving GitHub Copilot full schema awareness (zero row data!).
+                    let doc_with_schema = if ddl.is_empty() {
+                        req.sql
+                    } else {
+                        format!("{}\n\n/* Schema (DDL only):\n{ddl}\n*/\n", req.sql)
+                    };
+                    let line = req.line;
+                    let character = req.character;
+                    let res = tokio::task::spawn_blocking(move || {
+                        copilot.request_inline_completion_for_text(
+                            &uri,
+                            &doc_with_schema,
+                            line,
+                            character,
+                        )
+                    })
+                    .await;
+                    return match res {
+                        Ok(Ok(opt)) => Ok(opt),
+                        Ok(Err(err)) => {
+                            tracing::debug!(error = %err, "copilot inline completion skipped");
+                            Ok(None)
+                        }
+                        Err(_) => Ok(None),
+                    };
+                }
 
                 let mut split = req.cursor_offset.min(req.sql.len());
                 while split > 0 && !req.sql.is_char_boundary(split) {
@@ -387,6 +401,9 @@ fn build_copilot_auth_callbacks(
 ) -> CopilotAuthCallbacks {
     #[cfg(feature = "ai")]
     {
+        let cop_probe = copilot.clone();
+        let cop_install = copilot.clone();
+        let br_install = _bridge.clone();
         let cop_check = copilot.clone();
         let br_check = _bridge.clone();
         let cop_start = copilot.clone();
@@ -397,6 +414,71 @@ fn build_copilot_auth_callbacks(
         let br_out = _bridge;
 
         CopilotAuthCallbacks {
+            probe_local: Some(Arc::new(move |binary| {
+                let detected = rudmes_ai::detect_copilot_binary(binary);
+                (detected.display_label(), cop_probe.cached_signed_in_user())
+            })),
+            install_server: Some(Arc::new(move |ui_state, window, cx| {
+                {
+                    let mut g = ui_state.write();
+                    g.busy = true;
+                    g.status_text =
+                        "Installing @github/copilot-language-server into ~/.local/share/rudmes/copilot…"
+                            .to_string();
+                }
+                window.refresh();
+                let cop = cop_install.clone();
+                let win_h = window.window_handle();
+                br_install.spawn_to_gpui(
+                    cx,
+                    move |_| async move {
+                        tokio::task::spawn_blocking(move || {
+                            let target_dir =
+                                rudmes_ai::default_managed_copilot_dir().ok_or_else(|| {
+                                    "Unable to determine local data directory for Copilot server"
+                                        .to_string()
+                                })?;
+                            let bin = rudmes_ai::install_copilot_server(&target_dir)
+                                .map_err(|e| e.to_string())?;
+                            cop.reconfigure(rudmes_ai::CopilotConfig {
+                                enabled: true,
+                                binary_path: bin.to_string_lossy().into_owned(),
+                                ..Default::default()
+                            });
+                            let auth = cop.check_auth_status().ok();
+                            Ok::<_, String>(auth)
+                        })
+                        .await
+                        .map_err(|e| format!("Task join error: {e}"))?
+                    },
+                    move |res, cx| {
+                        {
+                            let mut g = ui_state.write();
+                            g.busy = false;
+                            match res {
+                                Ok(Some(rudmes_ai::CopilotAuthStatus::SignedIn { user })) => {
+                                    g.server_detected = true;
+                                    g.signed_in_user = Some(user.clone());
+                                    g.device_flow = None;
+                                    g.status_text = format!(
+                                        "Server installed & signed in to GitHub Copilot as @{user}"
+                                    );
+                                }
+                                Ok(_) => {
+                                    g.server_detected = true;
+                                    g.status_text =
+                                        "Copilot server installed — click Sign in to GitHub"
+                                            .to_string();
+                                }
+                                Err(err) => {
+                                    g.status_text = err;
+                                }
+                            }
+                        }
+                        let _ = win_h.update(cx, |_, w, _| w.refresh());
+                    },
+                );
+            })),
             check_status: Some(Arc::new(move |binary, ui_state, window, cx| {
                 {
                     let mut g = ui_state.write();
@@ -429,15 +511,17 @@ fn build_copilot_auth_callbacks(
                             g.busy = false;
                             match res {
                                 Ok(rudmes_ai::CopilotAuthStatus::SignedIn { user }) => {
+                                    g.server_detected = true;
                                     g.signed_in_user = Some(user.clone());
                                     g.device_flow = None;
                                     g.status_text =
                                         format!("Signed in to GitHub Copilot as @{user}");
                                 }
                                 Ok(rudmes_ai::CopilotAuthStatus::NotSignedIn) => {
+                                    g.server_detected = true;
                                     g.signed_in_user = None;
                                     g.status_text =
-                                        "Not signed in — click Sign in with GitHub".to_string();
+                                        "Not signed in — click Sign in to GitHub".to_string();
                                 }
                                 Ok(rudmes_ai::CopilotAuthStatus::Error(msg)) => {
                                     g.status_text = msg;
@@ -486,12 +570,14 @@ fn build_copilot_auth_callbacks(
                             g.busy = false;
                             match res {
                                 Ok(rudmes_ai::SignInInitiateOutcome::AlreadySignedIn { user }) => {
+                                    g.server_detected = true;
                                     g.signed_in_user = Some(user.clone());
                                     g.device_flow = None;
                                     g.status_text =
                                         format!("Already signed in to GitHub Copilot as @{user}");
                                 }
                                 Ok(rudmes_ai::SignInInitiateOutcome::DeviceFlow(df)) => {
+                                    g.server_detected = true;
                                     g.device_flow = Some(CopilotDeviceCodeInfo {
                                         user_code: df.user_code.clone(),
                                         verification_uri: df.verification_uri.clone(),
@@ -543,6 +629,7 @@ fn build_copilot_auth_callbacks(
                             g.busy = false;
                             match res {
                                 Ok(rudmes_ai::CopilotAuthStatus::SignedIn { user }) => {
+                                    g.server_detected = true;
                                     g.signed_in_user = Some(user.clone());
                                     g.device_flow = None;
                                     g.status_text =
@@ -678,7 +765,15 @@ fn main() -> Result<()> {
     let history_store = HistoryStore::open_default().ok();
     let datasource_store = DataSourceStore::open_default(None).ok();
 
-    let secrets: Arc<dyn SecretStore> = Arc::new(KeychainStore::default());
+    let keychain: Arc<dyn SecretStore> = Arc::new(KeychainStore::default());
+    let secrets: Arc<dyn SecretStore> = match default_data_dir() {
+        Ok(dir) => Arc::new(EncryptedVaultStore::new(
+            dir.join("secrets.vault"),
+            keychain.clone(),
+            Some(keychain),
+        )),
+        Err(_) => keychain,
+    };
     let registry = build_driver_registry();
     let (tofu_tx, tofu_rx) = tokio::sync::mpsc::unbounded_channel::<(
         HostKeyChallenge,
@@ -1383,14 +1478,17 @@ fn main() -> Result<()> {
                     let sec = secrets_for_hooks.clone();
                     #[cfg(feature = "ai")]
                     let cop = copilot_for_hooks;
-                    Arc::new(move |req| {
+                    Arc::new(move |mut req| {
                         if let Some(key_upd) = req.api_key_update {
                             match key_upd {
-                                Some(secret) => sec
-                                    .set_secret(AI_KEYCHAIN_SECRET_ID, &secret)
-                                    .map_err(|e| e.to_string())?,
+                                Some(secret) => {
+                                    sec.set_secret(AI_KEYCHAIN_SECRET_ID, &secret)
+                                        .map_err(|e| e.to_string())?;
+                                    req.config.has_saved_api_key = true;
+                                }
                                 None => {
                                     let _ = sec.delete_secret(AI_KEYCHAIN_SECRET_ID);
+                                    req.config.has_saved_api_key = false;
                                 }
                             }
                         }

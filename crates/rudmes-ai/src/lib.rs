@@ -13,7 +13,9 @@ pub use byok::{
     extract_completion_text, strip_code_fences,
 };
 pub use copilot::{
-    CopilotAuthStatus, CopilotConfig, CopilotManager, CopilotState, DeviceFlowPrompt,
-    SignInInitiateOutcome, strip_line_prefix_overlap,
+    CopilotAuthStatus, CopilotBinaryStatus, CopilotConfig, CopilotManager, CopilotState,
+    DeviceFlowPrompt, SignInInitiateOutcome, default_managed_copilot_dir, detect_copilot_binary,
+    install_copilot_server, managed_copilot_binary_path, resolve_copilot_binary,
+    strip_line_prefix_overlap,
 };
 pub use privacy::{build_schema_context_ddl, sanitize_prompt_text};
