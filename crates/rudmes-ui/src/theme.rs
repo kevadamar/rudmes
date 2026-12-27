@@ -1,6 +1,12 @@
-//! Design system tokens, WCAG AA verified Light/Dark palettes, and typography.
+//! Neobrutalism Design System tokens, WCAG AA verified Light/Dark palettes, and typography.
+//!
+//! Palette, crisp ink borders, sharp radii (`4px`/`5px`), and zero-blur hard offset
+//! elevation shadows follow the Neobrutalism Design System (Light: `#FFFFFF` / `#E5FEFF`
+//! with `#000000` ink & `#7DF9FF` primary accent; Dark: `#151515` / `#292929` with
+//! `#FFFFFF` ink & `#7DF9FF` primary accent). Every foreground/background pair is
+//! tested to meet WCAG AA (`>= 4.5:1`).
 
-use gpui::{App, FontFeatures, Hsla, SharedString, Window, px, rgb};
+use gpui::{App, BoxShadow, FontFeatures, Hsla, SharedString, Window, px, rgb};
 use gpui_component::theme::{Theme, ThemeMode};
 use std::sync::Arc;
 
@@ -9,6 +15,47 @@ use std::sync::Arc;
 #[must_use]
 pub fn tabular_nums() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
+/// Primary ink border & hard-shadow color for Neobrutalist surfaces.
+#[must_use]
+pub fn brutal_ink(is_dark: bool) -> Hsla {
+    if is_dark {
+        hex_to_hsla("#E5E5E5")
+    } else {
+        hex_to_hsla("#000000")
+    }
+}
+
+/// Secondary mint-cyan container tint from the Neobrutalism color system
+/// (`#E5FEFF` light, calm deep teal `#1A2F31` dark).
+#[must_use]
+pub fn brutal_tint(is_dark: bool) -> Hsla {
+    if is_dark {
+        hex_to_hsla("#1A2F31")
+    } else {
+        hex_to_hsla("#E5FEFF")
+    }
+}
+
+/// Warm highlight tint (`#FFFFCC` light, `#332F12` dark) reserved for secondary callouts.
+#[must_use]
+pub fn brutal_yellow(is_dark: bool) -> Hsla {
+    if is_dark {
+        hex_to_hsla("#332F12")
+    } else {
+        hex_to_hsla("#FFFFCC")
+    }
+}
+
+/// Zero-blur hard offset drop shadow matching the Neobrutalism Elevation scale.
+#[must_use]
+pub fn brutal_shadow(is_dark: bool, offset_px: f32) -> Vec<BoxShadow> {
+    vec![BoxShadow::new(
+        px(offset_px),
+        px(offset_px),
+        brutal_ink(is_dark),
+    )]
 }
 
 /// Hex palette tokens for contrast auditing and GPUI conversion.
@@ -27,7 +74,7 @@ pub struct PaletteColors {
     pub danger: &'static str,
 }
 
-/// Named theme presets selectable in Settings (`P7-05`).
+/// Named theme presets selectable in Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
     Light,
@@ -52,8 +99,8 @@ impl ThemePreset {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Light => "Light",
-            Self::Dark => "Dark",
+            Self::Light => "Neobrutal Light",
+            Self::Dark => "Neobrutal Dark",
             Self::SolarizedLight => "Solarized Light",
             Self::SolarizedDark => "Solarized Dark",
             Self::Darcula => "Darcula",
@@ -89,34 +136,36 @@ impl ThemePreset {
 pub struct RudmesPalette;
 
 impl RudmesPalette {
-    /// Calm macOS-native Light palette.
+    /// Neobrutalism Light palette: crisp print canvas (`#F5F5EE`), `#FFFFFF` cards,
+    /// `#E5FEFF` mint-cyan chrome, `#000000` ink borders, and `#7DF9FF` primary accent.
     pub const LIGHT: PaletteColors = PaletteColors {
-        bg: "#F8FAFC",
+        bg: "#F5F5EE",
         surface: "#FFFFFF",
-        surface_elevated: "#F1F5F9",
-        border: "#CBD5E1",
-        fg: "#0F172A",
-        fg_muted: "#475569",
-        accent: "#1D4ED8",
-        accent_fg: "#FFFFFF",
-        success: "#047857",
-        warning: "#92400E",
-        danger: "#B91C1C",
+        surface_elevated: "#E5FEFF",
+        border: "#000000",
+        fg: "#000000",
+        fg_muted: "#334155",
+        accent: "#7DF9FF",
+        accent_fg: "#000000",
+        success: "#106B1C",
+        warning: "#855200",
+        danger: "#AA310B",
     };
 
-    /// Crisp low-glare Dark palette.
+    /// Neobrutalism Dark palette: `#151515` base, `#1E1E1E` panels, `#292929` elevated
+    /// bars, high-contrast `#D6D6D6` ink borders, and `#7DF9FF` primary accent.
     pub const DARK: PaletteColors = PaletteColors {
-        bg: "#0F1115",
-        surface: "#161920",
-        surface_elevated: "#1E222B",
-        border: "#2D3340",
-        fg: "#F1F5F9",
-        fg_muted: "#94A3B8",
-        accent: "#3B82F6",
-        accent_fg: "#0B1220",
-        success: "#34D399",
-        warning: "#FBBF24",
-        danger: "#F87171",
+        bg: "#151515",
+        surface: "#1E1E1E",
+        surface_elevated: "#292929",
+        border: "#D6D6D6",
+        fg: "#FFFFFF",
+        fg_muted: "#C4CCD4",
+        accent: "#7DF9FF",
+        accent_fg: "#000000",
+        success: "#52FF52",
+        warning: "#FFFF55",
+        danger: "#FF8660",
     };
 
     /// Solarized Light palette (WCAG AA tuned foregrounds).
@@ -124,7 +173,7 @@ impl RudmesPalette {
         bg: "#FDF6E3",
         surface: "#FFFBF0",
         surface_elevated: "#EEE8D5",
-        border: "#C9C1AA",
+        border: "#2A5355",
         fg: "#073642",
         fg_muted: "#475C63",
         accent: "#1D5F91",
@@ -139,7 +188,7 @@ impl RudmesPalette {
         bg: "#002B36",
         surface: "#073642",
         surface_elevated: "#0E4452",
-        border: "#295B68",
+        border: "#53A6AA",
         fg: "#EEE8D5",
         fg_muted: "#A3B6B8",
         accent: "#55A6E0",
@@ -149,12 +198,12 @@ impl RudmesPalette {
         danger: "#F27975",
     };
 
-    /// JetBrains Darcula-inspired Dark palette.
+    /// Darcula-inspired Dark palette.
     pub const DARCULA: PaletteColors = PaletteColors {
         bg: "#1E1F22",
         surface: "#2B2D30",
         surface_elevated: "#34373B",
-        border: "#4B4E54",
+        border: "#6F737A",
         fg: "#DFE1E5",
         fg_muted: "#9DA0A8",
         accent: "#548AF7",
@@ -172,7 +221,7 @@ impl RudmesPalette {
         border: "#FFFFFF",
         fg: "#FFFFFF",
         fg_muted: "#E5E7EB",
-        accent: "#60A5FA",
+        accent: "#FFFF00",
         accent_fg: "#000000",
         success: "#4ADE80",
         warning: "#FACC15",
@@ -198,7 +247,7 @@ pub fn hex_to_hsla(hex: &str) -> Hsla {
     rgb(raw).into()
 }
 
-/// Applies the calibrated `rudmes` design tokens and native macOS typography
+/// Applies the calibrated `rudmes` design tokens and native typography
 /// to the global `gpui_component` [`Theme`].
 pub fn apply_rudmes_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
     let preset = if mode.is_dark() {
@@ -209,44 +258,131 @@ pub fn apply_rudmes_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut
     apply_theme_preset(preset, window, cx);
 }
 
-/// Applies any named [`ThemePreset`] (`Light`, `Dark`, `Solarized`, `Darcula`, `High Contrast`).
+/// Applies any named [`ThemePreset`] (`Neobrutal Light`, `Neobrutal Dark`, `Solarized`, `Darcula`, `High Contrast`).
 pub fn apply_theme_preset(preset: ThemePreset, window: Option<&mut Window>, cx: &mut App) {
     Theme::change(preset.mode(), window, cx);
     let palette = preset.palette();
+    let is_dark = preset.mode().is_dark();
+
+    let bg = hex_to_hsla(palette.bg);
+    let surface = hex_to_hsla(palette.surface);
+    let elevated = hex_to_hsla(palette.surface_elevated);
+    let border = hex_to_hsla(palette.border);
+    let fg = hex_to_hsla(palette.fg);
+    let fg_muted = hex_to_hsla(palette.fg_muted);
+    let accent = hex_to_hsla(palette.accent);
+    let accent_fg = hex_to_hsla(palette.accent_fg);
+    let success = hex_to_hsla(palette.success);
+    let warning = hex_to_hsla(palette.warning);
+    let danger = hex_to_hsla(palette.danger);
+
+    let accent_hover = if is_dark {
+        hex_to_hsla("#A8FBFF")
+    } else {
+        hex_to_hsla("#52EEFF")
+    };
+    let accent_active = hex_to_hsla("#53A6AA");
+    let hover_surface = if is_dark {
+        hex_to_hsla("#323232")
+    } else {
+        hex_to_hsla("#D4FDFF")
+    };
+    let mut selection = accent;
+    selection.a = if is_dark { 0.28 } else { 0.45 };
 
     Theme::update(cx, |theme| {
-        // Native macOS system UI font (SF Pro) and Menlo/SF Mono monospace.
+        // Keep system UI font & probed monospace font; lock crisp Neobrutalist geometry.
         theme.font_family = SharedString::from(".SystemUIFont");
         theme.font_size = px(13.0);
-        theme.mono_font_family = if cfg!(target_os = "macos") {
-            SharedString::from("Menlo")
-        } else {
-            SharedString::from("monospace")
-        };
+        if cfg!(target_os = "macos") {
+            theme.mono_font_family = SharedString::from("Menlo");
+        }
         theme.mono_font_size = px(12.5);
-        theme.radius = px(6.0);
-        theme.radius_lg = px(10.0);
+        theme.radius = px(4.0);
+        theme.radius_lg = px(5.0);
+        theme.shadow = false;
 
-        // Apply calibrated surface, text, border, and accent colors.
-        theme.colors.background = hex_to_hsla(palette.bg);
-        theme.colors.foreground = hex_to_hsla(palette.fg);
-        theme.colors.muted = hex_to_hsla(palette.surface_elevated);
-        theme.colors.muted_foreground = hex_to_hsla(palette.fg_muted);
-        theme.colors.border = hex_to_hsla(palette.border);
-        theme.colors.primary = hex_to_hsla(palette.accent);
-        theme.colors.primary_foreground = hex_to_hsla(palette.accent_fg);
-        theme.colors.title_bar = hex_to_hsla(palette.surface_elevated);
-        theme.colors.title_bar_border = hex_to_hsla(palette.border);
-        theme.colors.tab_bar = hex_to_hsla(palette.surface_elevated);
-        theme.colors.tab_active = hex_to_hsla(palette.surface);
-        theme.colors.tab_active_foreground = hex_to_hsla(palette.fg);
-        theme.colors.secondary = hex_to_hsla(palette.surface_elevated);
-        theme.colors.secondary_foreground = hex_to_hsla(palette.fg);
-        theme.colors.sidebar = hex_to_hsla(palette.surface);
-        theme.colors.sidebar_border = hex_to_hsla(palette.border);
-        theme.colors.success = hex_to_hsla(palette.success);
-        theme.colors.warning = hex_to_hsla(palette.warning);
-        theme.colors.danger = hex_to_hsla(palette.danger);
+        // Core surfaces & ink
+        theme.colors.background = bg;
+        theme.colors.foreground = fg;
+        theme.colors.muted = elevated;
+        theme.colors.muted_foreground = fg_muted;
+        theme.colors.border = border;
+        theme.colors.input = border;
+        theme.colors.ring = accent;
+        theme.colors.caret = fg;
+        theme.colors.selection = selection;
+
+        // Primary & accent controls
+        theme.colors.primary = accent;
+        theme.colors.primary_foreground = accent_fg;
+        theme.colors.primary_hover = accent_hover;
+        theme.colors.primary_active = accent_active;
+        theme.colors.button_primary = accent;
+        theme.colors.button_primary_foreground = accent_fg;
+        theme.colors.button_primary_hover = accent_hover;
+        theme.colors.button_primary_active = accent_active;
+
+        // Standard & secondary buttons
+        theme.colors.button = surface;
+        theme.colors.button_foreground = fg;
+        theme.colors.button_hover = hover_surface;
+        theme.colors.button_active = elevated;
+        theme.colors.secondary = surface;
+        theme.colors.secondary_foreground = fg;
+        theme.colors.secondary_hover = hover_surface;
+        theme.colors.secondary_active = elevated;
+        theme.colors.button_secondary = surface;
+        theme.colors.button_secondary_foreground = fg;
+        theme.colors.button_secondary_hover = hover_surface;
+        theme.colors.button_secondary_active = elevated;
+
+        // Interactive hover/accent fills
+        theme.colors.accent = hover_surface;
+        theme.colors.accent_foreground = fg;
+        theme.colors.popover = surface;
+        theme.colors.popover_foreground = fg;
+
+        // Chrome: title bar, status bar, tabs, sidebar
+        theme.colors.title_bar = elevated;
+        theme.colors.title_bar_border = border;
+        theme.colors.status_bar = elevated;
+        theme.colors.status_bar_border = border;
+        theme.colors.tab_bar = elevated;
+        theme.colors.tab_bar_segmented = surface;
+        theme.colors.tab = elevated;
+        theme.colors.tab_foreground = fg_muted;
+        theme.colors.tab_active = surface;
+        theme.colors.tab_active_foreground = fg;
+        theme.colors.sidebar = surface;
+        theme.colors.sidebar_foreground = fg;
+        theme.colors.sidebar_border = border;
+        theme.colors.sidebar_accent = hover_surface;
+        theme.colors.sidebar_accent_foreground = fg;
+
+        // Lists & tables
+        theme.colors.list = surface;
+        theme.colors.list_even = bg;
+        theme.colors.list_head = elevated;
+        theme.colors.list_hover = hover_surface;
+        theme.colors.list_active = hover_surface;
+        theme.colors.list_active_border = border;
+        theme.colors.table = surface;
+        theme.colors.table_even = bg;
+        theme.colors.table_head = elevated;
+        theme.colors.table_head_foreground = fg;
+        theme.colors.table_hover = hover_surface;
+        theme.colors.table_active = hover_surface;
+        theme.colors.table_active_border = accent;
+        theme.colors.table_row_border = border;
+
+        // Semantic statuses
+        theme.colors.success = success;
+        theme.colors.success_foreground = accent_fg;
+        theme.colors.warning = warning;
+        theme.colors.warning_foreground = accent_fg;
+        theme.colors.danger = danger;
+        theme.colors.danger_foreground = hex_to_hsla("#FFFFFF");
     });
 }
 
@@ -258,6 +394,10 @@ mod tests {
     fn assert_palette_wcag(name: &str, p: PaletteColors) {
         assert!(meets_wcag_aa(p.fg, p.bg), "{name}: fg on bg");
         assert!(meets_wcag_aa(p.fg, p.surface), "{name}: fg on surface");
+        assert!(
+            meets_wcag_aa(p.fg, p.surface_elevated),
+            "{name}: fg on surface_elevated"
+        );
         assert!(meets_wcag_aa(p.fg_muted, p.bg), "{name}: fg_muted on bg");
         assert!(
             meets_wcag_aa(p.fg_muted, p.surface),

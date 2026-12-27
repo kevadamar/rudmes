@@ -8,7 +8,7 @@ use crate::actions::{
     SHORTCUT_CANCEL, SHORTCUT_COMMIT, SHORTCUT_EXECUTE, ToggleBookmark, ToggleTxMode,
     tooltip_with_shortcut,
 };
-use crate::theme::{hex_to_hsla, tabular_nums};
+use crate::theme::{brutal_ink, brutal_shadow, hex_to_hsla, tabular_nums};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement, Render, SharedString, Styled,
@@ -575,17 +575,20 @@ impl Render for SqlConsolePanel {
             })
             .child(
                 h_flex()
-                    .px_2()
-                    .py_1()
+                    .px_2p5()
+                    .py_1p5()
                     .gap_1p5()
-                    .border_b_1()
-                    .border_color(theme.border)
+                    .border_b_2()
+                    .border_color(brutal_ink(is_dark))
                     .bg(theme.tab_bar)
                     .items_center()
                     .child(
                         Button::new(SharedString::from(format!("con-run-{}", self.tab_id)))
                             .primary()
                             .xsmall()
+                            .border_2()
+                            .border_color(brutal_ink(is_dark))
+                            .shadow(brutal_shadow(is_dark, 2.0))
                             .icon(Icon::empty().path("icons/play.svg"))
                             .label(if self.running { "Running…" } else { "Run" })
                             .tooltip(tooltip_with_shortcut(
@@ -600,6 +603,8 @@ impl Render for SqlConsolePanel {
                         Button::new(SharedString::from(format!("con-script-{}", self.tab_id)))
                             .outline()
                             .xsmall()
+                            .border_1()
+                            .border_color(brutal_ink(is_dark))
                             .label("Script")
                             .tooltip("Execute entire SQL script (⌘⇧↩)")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -611,6 +616,8 @@ impl Render for SqlConsolePanel {
                             Button::new(SharedString::from(format!("con-stop-{}", self.tab_id)))
                                 .outline()
                                 .xsmall()
+                                .border_1()
+                                .border_color(brutal_ink(is_dark))
                                 .icon(Icon::empty().path("icons/square.svg"))
                                 .label("Stop")
                                 .tooltip(tooltip_with_shortcut("Cancel query", SHORTCUT_CANCEL))
@@ -623,8 +630,11 @@ impl Render for SqlConsolePanel {
                     })
                     .child(
                         Button::new(SharedString::from(format!("con-ds-{}", self.tab_id)))
-                            .ghost()
+                            .outline()
                             .xsmall()
+                            .bg(theme.sidebar)
+                            .border_1()
+                            .border_color(brutal_ink(is_dark))
                             .icon(Icon::empty().path("icons/hard-drive.svg"))
                             .label(ds_label)
                             .tooltip("Click to switch target Data Source")

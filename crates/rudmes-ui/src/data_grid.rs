@@ -9,7 +9,7 @@ use crate::grid_dialogs::{
 };
 use crate::phase5_dialogs::{open_export_dialog, open_grants_dialog, open_modify_table_dialog};
 use crate::phase6_dialogs::{open_chart_dialog, open_erd_dialog};
-use crate::theme::tabular_nums;
+use crate::theme::{brutal_ink, tabular_nums};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
@@ -1057,11 +1057,11 @@ impl Render for DataGridPanel {
             })
             .child(
                 h_flex()
-                    .px_2()
-                    .py_1()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(theme.border)
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_1p5()
+                    .border_b_2()
+                    .border_color(brutal_ink(theme.mode.is_dark()))
                     .bg(theme.tab_bar)
                     .flex_wrap()
                     .items_center()

@@ -40,8 +40,7 @@ use crate::settings_dialog::open_settings_dialog;
 use crate::sql_console::{ConsoleCallbacks, SqlConsolePanel};
 use crate::sql_dialogs::{open_completion_dialog, open_intentions_dialog, open_templates_dialog};
 use crate::sync::identifier_at_offset;
-use crate::theme::ThemePreset;
-use crate::theme::{apply_rudmes_theme, tabular_nums};
+use crate::theme::{ThemePreset, apply_rudmes_theme, brutal_ink, brutal_shadow, tabular_nums};
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Window, div,
@@ -49,7 +48,9 @@ use gpui::{
 };
 use gpui_component::TitleBar;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::dock::{DockArea, DockEvent, DockLayout, DockPlacement, DockSkin};
+use gpui_component::dock::{
+    DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, panel_handle,
+};
 use gpui_component::status_bar::StatusBar;
 use gpui_component::theme::{ActiveTheme as _, ThemeMode};
 use gpui_component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
@@ -292,7 +293,7 @@ impl WorkspaceShell {
             level: OutputLevel::Info,
             timestamp: current_hms(),
             message: format!(
-                "rudmes Phase 2 ready{}",
+                "rudmes v0.1.0 ready{}",
                 startup_ms
                     .map(|ms| format!(" ({ms:.1} ms)"))
                     .unwrap_or_default()
@@ -496,12 +497,16 @@ impl WorkspaceShell {
 
         dock_area.update(cx, |area, cx| {
             area.set_bottom_dock_spans_sides(false, cx);
-            area.set_center(DockLayout::tabs().panel(welcome), window, cx);
+            area.set_center(
+                DockLayout::tabs().panel_view(panel_handle(welcome), cx),
+                window,
+                cx,
+            );
             area.set_dock(
                 DockPlacement::Left,
                 DockLayout::tabs()
-                    .panel(explorer.clone())
-                    .panel(files.clone()),
+                    .panel_view(panel_handle(explorer.clone()), cx)
+                    .panel_view(panel_handle(files.clone()), cx),
                 window,
                 cx,
             );
@@ -509,13 +514,13 @@ impl WorkspaceShell {
             area.set_dock(
                 DockPlacement::Bottom,
                 DockLayout::tabs()
-                    .panel(results.clone())
-                    .panel(services.clone())
-                    .panel(output)
-                    .panel(history.clone())
-                    .panel(explain.clone())
-                    .panel(problems.clone())
-                    .panel(changes.clone())
+                    .panel_view(panel_handle(results.clone()), cx)
+                    .panel_view(panel_handle(services.clone()), cx)
+                    .panel_view(panel_handle(output), cx)
+                    .panel_view(panel_handle(history.clone()), cx)
+                    .panel_view(panel_handle(explain.clone()), cx)
+                    .panel_view(panel_handle(problems.clone()), cx)
+                    .panel_view(panel_handle(changes.clone()), cx)
                     .active_index(0),
                 window,
                 cx,
@@ -524,9 +529,9 @@ impl WorkspaceShell {
             area.set_dock(
                 DockPlacement::Right,
                 DockLayout::tabs()
-                    .panel(value_editor.clone())
-                    .panel(structure.clone())
-                    .panel(stats.clone()),
+                    .panel_view(panel_handle(value_editor.clone()), cx)
+                    .panel_view(panel_handle(structure.clone()), cx)
+                    .panel_view(panel_handle(stats.clone()), cx),
                 window,
                 cx,
             );
@@ -955,7 +960,13 @@ impl WorkspaceShell {
         });
         self.consoles.push((id, panel.clone()));
         self.dock_area.update(cx, |area, cx| {
-            area.add_panel(panel.clone(), DockPlacement::Center, None, window, cx);
+            area.add_panel_view(
+                panel_handle(panel.clone()),
+                DockPlacement::Center,
+                None,
+                window,
+                cx,
+            );
         });
         panel
     }
@@ -1605,7 +1616,7 @@ impl WorkspaceShell {
         self.grids.push((gid.clone(), panel.clone()));
         self.active_grid_id = Some(gid);
         self.dock_area.update(cx, |area, cx| {
-            area.add_panel(panel, DockPlacement::Center, None, window, cx);
+            area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
         });
     }
 
@@ -1905,14 +1916,20 @@ impl WorkspaceShell {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_dark = cx.theme().mode.is_dark();
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
         let theme_icon = if is_dark {
             "icons/sun.svg"
         } else {
             "icons/moon.svg"
         };
-        let muted = cx.theme().muted_foreground;
-        let fg = cx.theme().foreground;
+        let theme_label = if is_dark { "Light" } else { "Dark" };
+        let ink = brutal_ink(is_dark);
+        let accent = theme.primary;
+        let accent_fg = theme.primary_foreground;
+        let fg = theme.foreground;
+        let surface = theme.sidebar;
+        let mono = theme.mono_font_family.clone();
 
         TitleBar::new().child(
             h_flex()
@@ -1925,23 +1942,53 @@ impl WorkspaceShell {
                         .items_center()
                         .gap_2()
                         .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .border_2()
+                                .border_color(ink)
+                                .bg(accent)
+                                .shadow(brutal_shadow(is_dark, 2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                        .text_color(accent_fg)
+                                        .child("rudmes"),
+                                ),
+                        )
+                        .child(
                             div()
-                                .text_sm()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(ink)
+                                .bg(surface)
+                                .font_family(mono)
+                                .font_features(tabular_nums())
+                                .text_size(px(10.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(fg)
-                                .child("rudmes"),
-                        )
-                        .child(div().text_xs().text_color(muted).child("Phase 2")),
+                                .child("v0.1"),
+                        ),
                 )
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_1()
+                        .gap_1p5()
                         .child(
                             Button::new("tb-new-conn")
-                                .ghost()
+                                .primary()
                                 .xsmall()
+                                .border_2()
+                                .border_color(ink)
+                                .shadow(brutal_shadow(is_dark, 2.0))
                                 .icon(Icon::empty().path("icons/plus.svg"))
+                                .label("Connect")
                                 .tooltip(tooltip_with_shortcut(
                                     "New Connection",
                                     SHORTCUT_NEW_CONNECTION,
@@ -1951,11 +1998,59 @@ impl WorkspaceShell {
                                 }),
                         )
                         .child(
+                            Button::new("tb-new-console")
+                                .outline()
+                                .xsmall()
+                                .border_1()
+                                .border_color(ink)
+                                .icon(Icon::empty().path("icons/square-terminal.svg"))
+                                .label("SQL")
+                                .tooltip(tooltip_with_shortcut(
+                                    "New SQL Console",
+                                    SHORTCUT_NEW_CONSOLE,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(NewSqlConsole), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("tb-goto-obj")
+                                .outline()
+                                .xsmall()
+                                .border_1()
+                                .border_color(ink)
+                                .icon(Icon::empty().path("icons/search.svg"))
+                                .label("Find")
+                                .tooltip(tooltip_with_shortcut(
+                                    "Go to Database Object",
+                                    SHORTCUT_GOTO_OBJECT,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(GotoDatabaseObject), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("tb-palette")
+                                .outline()
+                                .xsmall()
+                                .border_1()
+                                .border_color(ink)
+                                .icon(Icon::empty().path("icons/settings-2.svg"))
+                                .label("Commands")
+                                .tooltip(tooltip_with_shortcut(
+                                    "Command Palette",
+                                    SHORTCUT_COMMAND_PALETTE,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(OpenCommandPalette), cx)
+                                }),
+                        )
+                        .child(
                             Button::new("tb-import-data")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::empty().path("icons/inbox.svg"))
-                                .tooltip("Import CSV / JSON / Excel Data Wizard")
+                                .tooltip("Import CSV / JSON / Excel Data")
                                 .on_click(cx.listener(|this, _, w, cx| {
                                     let Some(ds) = this.default_datasource() else {
                                         this.set_notice(
@@ -1995,50 +2090,11 @@ impl WorkspaceShell {
                                 })),
                         )
                         .child(
-                            Button::new("tb-new-console")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::empty().path("icons/square-terminal.svg"))
-                                .tooltip(tooltip_with_shortcut(
-                                    "New SQL Console",
-                                    SHORTCUT_NEW_CONSOLE,
-                                ))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(NewSqlConsole), cx)
-                                }),
-                        )
-                        .child(
-                            Button::new("tb-goto-obj")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::empty().path("icons/search.svg"))
-                                .tooltip(tooltip_with_shortcut(
-                                    "Go to Database Object",
-                                    SHORTCUT_GOTO_OBJECT,
-                                ))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(GotoDatabaseObject), cx)
-                                }),
-                        )
-                        .child(
-                            Button::new("tb-palette")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::empty().path("icons/settings-2.svg"))
-                                .tooltip(tooltip_with_shortcut(
-                                    "Command Palette",
-                                    SHORTCUT_COMMAND_PALETTE,
-                                ))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(OpenCommandPalette), cx)
-                                }),
-                        )
-                        .child(
                             Button::new("tb-notebook")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::empty().path("icons/book-open.svg"))
-                                .tooltip("Open SQL Notebook Mode (P7-01)")
+                                .tooltip("Open SQL Notebook")
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(OpenNotebook), cx)
                                 }),
@@ -2055,11 +2111,14 @@ impl WorkspaceShell {
                         )
                         .child(
                             Button::new("tb-theme")
-                                .ghost()
+                                .outline()
                                 .xsmall()
+                                .border_1()
+                                .border_color(ink)
                                 .icon(Icon::empty().path(theme_icon))
+                                .label(theme_label)
                                 .tooltip(tooltip_with_shortcut(
-                                    "Toggle Light / Dark Theme",
+                                    "Switch Light / Dark Theme",
                                     SHORTCUT_TOGGLE_THEME,
                                 ))
                                 .on_click(|_, window, cx| {
@@ -2072,8 +2131,12 @@ impl WorkspaceShell {
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let ink = brutal_ink(is_dark);
         let mono = theme.mono_font_family.clone();
+        let fg = theme.foreground;
         let muted = theme.muted_foreground;
+        let surface = theme.sidebar;
         let success = theme.success;
         let left_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Left);
         let bottom_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
@@ -2088,10 +2151,10 @@ impl WorkspaceShell {
             let boot_part = self
                 .telemetry
                 .startup_ms
-                .map(|ms| format!(" • {ms:.0} ms"))
+                .map(|ms| format!(" · {ms:.0} ms"))
                 .unwrap_or_default();
             Some(format!(
-                "{rss_part} • {} conn{boot_part}",
+                "{rss_part} · {} conn{boot_part}",
                 self.telemetry.active_connections
             ))
         } else {
@@ -2147,16 +2210,19 @@ impl WorkspaceShell {
                     )
                     .child(
                         div()
-                            .w(px(6.0))
-                            .h(px(6.0))
+                            .w(px(7.0))
+                            .h(px(7.0))
                             .rounded_full()
+                            .border_1()
+                            .border_color(ink)
                             .bg(success)
                             .ml_1(),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(muted)
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(fg)
                             .child(self.status_message.clone()),
                     ),
             )
@@ -2170,8 +2236,11 @@ impl WorkspaceShell {
                     .when_some(hud_text, |this, text| {
                         this.child(
                             Button::new("sb-memory-hud")
-                                .ghost()
+                                .outline()
                                 .xsmall()
+                                .bg(surface)
+                                .border_1()
+                                .border_color(ink)
                                 .font_family(mono)
                                 .font_features(tabular_nums())
                                 .icon(Icon::empty().path("icons/memory-stick.svg"))
@@ -2400,7 +2469,7 @@ impl Render for WorkspaceShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ColumnsList, _, cx| {
-                this.set_notice("Grid Columns List arrives in Phase 3 (P3-06)", cx);
+                this.set_notice("Open a Data Grid tab to filter and toggle columns (⌘F12)", cx);
             }))
             .on_action(cx.listener(|this, _: &CommitChanges, _, cx| {
                 if let Some(ds) = this.default_datasource() {
@@ -2452,7 +2521,13 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(|this, _: &OpenNotebook, window, cx| {
                 let panel = cx.new(|cx| SqlNotebookPanel::new(None, window, cx));
                 this.dock_area.update(cx, |area, cx| {
-                    area.add_panel(panel, DockPlacement::Center, None, window, cx);
+                    area.add_panel_view(
+                        panel_handle(panel),
+                        DockPlacement::Center,
+                        None,
+                        window,
+                        cx,
+                    );
                 });
                 this.set_notice("Opened SQL Notebook", cx);
             }))

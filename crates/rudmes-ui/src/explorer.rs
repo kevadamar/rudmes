@@ -1,7 +1,7 @@
 //! Virtualized Database Explorer Tree (`P1-15`) reading on-demand from `catalog.db`.
 
-use crate::actions::{NewConnection, SHORTCUT_NEW_CONNECTION, tooltip_with_shortcut};
-use crate::theme::{hex_to_hsla, tabular_nums};
+use crate::actions::{NewConnection, SHORTCUT_NEW_CONNECTION, TryDemoDb, tooltip_with_shortcut};
+use crate::theme::{brutal_ink, brutal_shadow, brutal_tint, hex_to_hsla, tabular_nums};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
@@ -704,8 +704,10 @@ impl Panel for ExplorerPanel {
 impl Render for ExplorerPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let ink = brutal_ink(is_dark);
+        let tint = brutal_tint(is_dark);
         let bg = theme.sidebar;
-        let border = theme.border;
         let muted = theme.muted_foreground;
         let fg = theme.foreground;
 
@@ -713,42 +715,111 @@ impl Render for ExplorerPanel {
             return v_flex()
                 .size_full()
                 .bg(bg)
-                .items_center()
-                .justify_center()
-                .px_5()
-                .gap_2()
                 .child(
-                    Icon::empty()
-                        .path("icons/hard-drive.svg")
-                        .small()
-                        .text_color(muted),
+                    h_flex()
+                        .px_2p5()
+                        .py_2()
+                        .border_b_2()
+                        .border_color(ink)
+                        .bg(theme.tab_bar)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(fg)
+                                .child("Connections"),
+                        )
+                        .child(
+                            Button::new("exp-hdr-add")
+                                .outline()
+                                .xsmall()
+                                .border_1()
+                                .border_color(ink)
+                                .icon(Icon::empty().path("icons/plus.svg"))
+                                .label("New")
+                                .tooltip(tooltip_with_shortcut(
+                                    "New Connection",
+                                    SHORTCUT_NEW_CONNECTION,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(NewConnection), cx);
+                                }),
+                        ),
                 )
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(fg)
-                        .child("No data sources yet"),
-                )
-                .child(
-                    div().text_xs().text_center().text_color(muted).child(
-                        "Add PostgreSQL, MySQL, or SQLite. Connections stay lazy until needed.",
+                    v_flex().flex_1().p_3().justify_center().child(
+                        v_flex()
+                            .p_4()
+                            .gap_2p5()
+                            .rounded(px(4.0))
+                            .border_2()
+                            .border_color(ink)
+                            .bg(tint)
+                            .shadow(brutal_shadow(is_dark, 3.0))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::empty()
+                                            .path("icons/hard-drive.svg")
+                                            .small()
+                                            .text_color(fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child("No data sources"),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(muted).child(
+                                "Connect PostgreSQL, MySQL, SQLite, or load the sample database.",
+                            ))
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .mt_1()
+                                    .child(
+                                        Button::new("exp-empty-new-conn")
+                                            .primary()
+                                            .xsmall()
+                                            .w_full()
+                                            .border_2()
+                                            .border_color(ink)
+                                            .shadow(brutal_shadow(is_dark, 2.0))
+                                            .icon(Icon::empty().path("icons/plus.svg"))
+                                            .label("New Connection")
+                                            .tooltip(tooltip_with_shortcut(
+                                                "New Connection",
+                                                SHORTCUT_NEW_CONNECTION,
+                                            ))
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(Box::new(NewConnection), cx);
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("exp-empty-demo-db")
+                                            .outline()
+                                            .xsmall()
+                                            .w_full()
+                                            .bg(bg)
+                                            .border_1()
+                                            .border_color(ink)
+                                            .icon(Icon::empty().path("icons/play.svg"))
+                                            .label("Load Demo DB")
+                                            .tooltip(
+                                                "Create and introspect a sample SQLite database",
+                                            )
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(Box::new(TryDemoDb), cx);
+                                            }),
+                                    ),
+                            ),
                     ),
-                )
-                .child(
-                    Button::new("exp-empty-new-conn")
-                        .primary()
-                        .xsmall()
-                        .mt_1()
-                        .icon(Icon::empty().path("icons/plus.svg"))
-                        .label("New Connection")
-                        .tooltip(tooltip_with_shortcut(
-                            "New Connection",
-                            SHORTCUT_NEW_CONNECTION,
-                        ))
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(NewConnection), cx);
-                        }),
                 )
                 .into_any_element();
         }
@@ -762,9 +833,10 @@ impl Render for ExplorerPanel {
                 h_flex()
                     .px_2()
                     .py_1p5()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(border)
+                    .gap_1p5()
+                    .border_b_2()
+                    .border_color(ink)
+                    .bg(theme.tab_bar)
                     .items_center()
                     .child(
                         div()
@@ -773,8 +845,10 @@ impl Render for ExplorerPanel {
                     )
                     .child(
                         Button::new("exp-tb-add")
-                            .ghost()
+                            .primary()
                             .xsmall()
+                            .border_1()
+                            .border_color(ink)
                             .icon(Icon::empty().path("icons/plus.svg"))
                             .tooltip(tooltip_with_shortcut(
                                 "New Connection",

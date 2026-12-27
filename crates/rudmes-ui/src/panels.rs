@@ -2,11 +2,11 @@
 //! live `FilesPanel` (attached `.sql` folders), `OutputPanel`, Right Inspector, and `WelcomePanel`.
 
 use crate::actions::{
-    ImportDataGrip, NewConnection, NewSqlConsole, OpenCommandPalette, OpenFile,
+    ImportDataGrip, NewConnection, NewSqlConsole, OpenCommandPalette, OpenFile, OpenSettings,
     SHORTCUT_COMMAND_PALETTE, SHORTCUT_EXECUTE, SHORTCUT_GOTO_OBJECT, SHORTCUT_NEW_CONNECTION,
-    SHORTCUT_NEW_CONSOLE, SHORTCUT_OPEN_FILE, TryDemoDb, tooltip_with_shortcut,
+    SHORTCUT_NEW_CONSOLE, SHORTCUT_OPEN_FILE, SHORTCUT_SETTINGS, TryDemoDb, tooltip_with_shortcut,
 };
-use crate::theme::tabular_nums;
+use crate::theme::{brutal_ink, brutal_shadow, brutal_tint, tabular_nums};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
@@ -791,44 +791,67 @@ fn render_empty_section(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let ink = brutal_ink(is_dark);
+    let tint = brutal_tint(is_dark);
     v_flex()
         .size_full()
         .items_center()
         .justify_center()
         .px_6()
-        .py_6()
-        .gap_2()
+        .py_4()
         .child(
-            Icon::empty()
-                .path(icon_path)
-                .small()
-                .text_color(theme.muted_foreground),
+            v_flex()
+                .max_w(px(400.0))
+                .px_5()
+                .py_4()
+                .gap_1p5()
+                .rounded(px(4.0))
+                .border_2()
+                .border_color(ink)
+                .bg(tint)
+                .shadow(brutal_shadow(is_dark, 3.0))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::empty()
+                                .path(icon_path)
+                                .small()
+                                .text_color(theme.foreground),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme.foreground)
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(body),
+                )
+                .when_some(hint, |this, h| {
+                    this.child(
+                        div()
+                            .mt_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(ink)
+                            .bg(theme.sidebar)
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.foreground)
+                            .child(h),
+                    )
+                }),
         )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .child(title),
-        )
-        .child(
-            div()
-                .max_w(px(340.0))
-                .text_xs()
-                .text_center()
-                .text_color(theme.muted_foreground)
-                .child(body),
-        )
-        .when_some(hint, |this, h| {
-            this.child(
-                div()
-                    .mt_1()
-                    .text_xs()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_color(theme.muted_foreground)
-                    .child(h),
-            )
-        })
 }
 
 /// UI-local tree representation of an execution plan node (`P4-14`).
@@ -1652,7 +1675,7 @@ impl Render for ValueEditorPanel {
                                 .outline()
                                 .xsmall()
                                 .label("Load Full")
-                                .tooltip("Fetch full untruncated LOB value (P3-16)")
+                                .tooltip("Fetch full untruncated LOB value")
                                 .on_click(move |_, window, cx| {
                                     if let Some(cb) = &cb_full {
                                         cb(r, c, window, cx);
@@ -1665,7 +1688,7 @@ impl Render for ValueEditorPanel {
                             .outline()
                             .xsmall()
                             .label("Load File")
-                            .tooltip("Load a local file into this cell/BLOB (P3-16)")
+                            .tooltip("Load a local file into this cell/BLOB")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
                                     files: true,
@@ -1715,9 +1738,7 @@ impl Render for ValueEditorPanel {
                             .outline()
                             .xsmall()
                             .label("Save LOB")
-                            .tooltip(
-                                "Save binary/LOB bytes to ~/.local/share/rudmes/exports (P3-16)",
-                            )
+                            .tooltip("Save binary/LOB bytes to Downloads")
                             .on_click(move |_, _, _| {
                                 let dir = std::env::var_os("HOME")
                                     .map(|h| std::path::PathBuf::from(h).join("Downloads"))
@@ -1745,7 +1766,7 @@ impl Render for ValueEditorPanel {
                                 .outline()
                                 .xsmall()
                                 .label("Open")
-                                .tooltip("Open URL or local file path (P3-21)")
+                                .tooltip("Open URL or local file path")
                                 .on_click(move |_, _, cx| {
                                     cx.open_url(&target);
                                 }),
@@ -2062,102 +2083,300 @@ impl Panel for WelcomePanel {
 impl Render for WelcomePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let ink = brutal_ink(is_dark);
+        let tint = brutal_tint(is_dark);
+        let surface = theme.sidebar;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
+
         v_flex()
             .size_full()
             .bg(theme.background)
             .items_center()
             .justify_center()
             .px_8()
-            .py_8()
-            .gap_6()
+            .py_6()
             .child(
                 v_flex()
-                    .items_center()
-                    .gap_2()
-                    .max_w(px(520.0))
-                    .child(div().text_xl().font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.foreground).child("Welcome to rudmes"))
-                    .child(div().text_sm().text_center().text_color(theme.muted_foreground).child(
-                        "Native Rust & GPUI database workbench. Zero idle connections, disk-cached catalogs, and 120 FPS rendering.",
-                    )),
-            )
-            .child(
-                h_flex()
-                    .gap_2p5()
-                    .flex_wrap()
-                    .justify_center()
+                    .w_full()
+                    .max_w(px(780.0))
+                    .gap_5()
                     .child(
-                        Button::new("welcome-new-conn")
-                            .primary()
-                            .icon(Icon::empty().path("icons/plus.svg"))
-                            .label("New Connection")
-                            .tooltip(tooltip_with_shortcut("New Connection", SHORTCUT_NEW_CONNECTION))
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(NewConnection), cx)),
+                        // Asymmetric Neobrutalist hero container (Figma Cards + Elevation)
+                        v_flex()
+                            .w_full()
+                            .p_6()
+                            .gap_4()
+                            .rounded(px(5.0))
+                            .border_2()
+                            .border_color(ink)
+                            .bg(tint)
+                            .shadow(brutal_shadow(is_dark, 5.0))
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_baseline()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(28.0))
+                                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                    .text_color(fg)
+                                                    .child("rudmes"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(3.0))
+                                                    .border_1()
+                                                    .border_color(ink)
+                                                    .bg(surface)
+                                                    .font_family(mono.clone())
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child("PostgreSQL · MySQL · SQLite · DuckDB"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .max_w(px(560.0))
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .child(
+                                                "Native Rust SQL workbench with lazy connections, disk-cached catalogs, and 120 FPS data grids.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .child(
+                                        Button::new("welcome-new-conn")
+                                            .primary()
+                                            .border_2()
+                                            .border_color(ink)
+                                            .shadow(brutal_shadow(is_dark, 3.0))
+                                            .icon(Icon::empty().path("icons/plus.svg"))
+                                            .label("New Connection")
+                                            .tooltip(tooltip_with_shortcut(
+                                                "New Connection",
+                                                SHORTCUT_NEW_CONNECTION,
+                                            ))
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(Box::new(NewConnection), cx)
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("welcome-demo-db")
+                                            .outline()
+                                            .bg(surface)
+                                            .border_2()
+                                            .border_color(ink)
+                                            .shadow(brutal_shadow(is_dark, 3.0))
+                                            .icon(Icon::empty().path("icons/play.svg"))
+                                            .label("Try Demo Database")
+                                            .tooltip("Create and introspect a sample SQLite database")
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(Box::new(TryDemoDb), cx)
+                                            }),
+                                    ),
+                            ),
                     )
                     .child(
-                        Button::new("welcome-new-console")
-                            .outline()
-                            .icon(Icon::empty().path("icons/square-terminal.svg"))
-                            .label("New SQL Console")
-                            .tooltip(tooltip_with_shortcut("Open SQL Console", SHORTCUT_NEW_CONSOLE))
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(NewSqlConsole), cx)),
+                        // Three tactile quick-start action cards
+                        h_flex()
+                            .w_full()
+                            .gap_4()
+                            .child(quick_action_card(
+                                "welcome-card-console",
+                                "icons/square-terminal.svg",
+                                "SQL Console",
+                                Some(SHORTCUT_NEW_CONSOLE),
+                                "Write queries with syntax highlighting, autocomplete, and draft autosave.",
+                                is_dark,
+                                surface,
+                                tint,
+                                fg,
+                                muted,
+                                mono.clone(),
+                                |window, cx| window.dispatch_action(Box::new(NewSqlConsole), cx),
+                            ))
+                            .child(quick_action_card(
+                                "welcome-card-file",
+                                "icons/folder-open.svg",
+                                "Open Local File",
+                                Some(SHORTCUT_OPEN_FILE),
+                                "Inspect SQLite, DuckDB, CSV, TSV, JSON, or Excel directly in the grid.",
+                                is_dark,
+                                surface,
+                                tint,
+                                fg,
+                                muted,
+                                mono.clone(),
+                                |window, cx| window.dispatch_action(Box::new(OpenFile), cx),
+                            ))
+                            .child(quick_action_card(
+                                "welcome-card-import",
+                                "icons/inbox.svg",
+                                "Import DataGrip",
+                                None,
+                                "Import non-secret dataSources.xml configs; passwords stay in Keychain.",
+                                is_dark,
+                                surface,
+                                tint,
+                                fg,
+                                muted,
+                                mono.clone(),
+                                |window, cx| window.dispatch_action(Box::new(ImportDataGrip), cx),
+                            )),
                     )
                     .child(
-                        Button::new("welcome-import-dg")
-                            .outline()
-                            .icon(Icon::empty().path("icons/inbox.svg"))
-                            .label("Import from DataGrip")
-                            .tooltip("Import non-secret dataSources.xml configuration")
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(ImportDataGrip), cx)),
-                    )
-                    .child(
-                        Button::new("welcome-open-file")
-                            .outline()
-                            .icon(Icon::empty().path("icons/folder-open.svg"))
-                            .label("Open File")
-                            .tooltip(tooltip_with_shortcut("Open SQLite, DuckDB, or CSV", SHORTCUT_OPEN_FILE))
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenFile), cx)),
-                    )
-                    .child(
-                        Button::new("welcome-demo-db")
-                            .outline()
-                            .icon(Icon::empty().path("icons/play.svg"))
-                            .label("Try Demo DB")
-                            .tooltip("Create and introspect a sample SQLite database")
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(TryDemoDb), cx)),
+                        // Keyboard shortcut strip with real clickable triggers
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .rounded(px(4.0))
+                            .border_2()
+                            .border_color(ink)
+                            .bg(surface)
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .gap_4()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(fg)
+                                    .child(shortcut_hint(
+                                        "Commands",
+                                        SHORTCUT_COMMAND_PALETTE,
+                                        mono.clone(),
+                                    ))
+                                    .child(shortcut_hint(
+                                        "Find Object",
+                                        SHORTCUT_GOTO_OBJECT,
+                                        mono.clone(),
+                                    ))
+                                    .child(shortcut_hint("Run SQL", SHORTCUT_EXECUTE, mono.clone()))
+                                    .child(shortcut_hint("Settings", SHORTCUT_SETTINGS, mono)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("welcome-settings-link")
+                                            .outline()
+                                            .xsmall()
+                                            .border_1()
+                                            .border_color(ink)
+                                            .label("Themes")
+                                            .tooltip(tooltip_with_shortcut(
+                                                "Appearance & Keymap Settings",
+                                                SHORTCUT_SETTINGS,
+                                            ))
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(Box::new(OpenSettings), cx)
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("welcome-palette-link")
+                                            .outline()
+                                            .xsmall()
+                                            .border_1()
+                                            .border_color(ink)
+                                            .icon(Icon::empty().path("icons/search.svg"))
+                                            .label("All Commands")
+                                            .tooltip(tooltip_with_shortcut(
+                                                "Open Command Palette",
+                                                SHORTCUT_COMMAND_PALETTE,
+                                            ))
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(
+                                                    Box::new(OpenCommandPalette),
+                                                    cx,
+                                                )
+                                            }),
+                                    ),
+                            ),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_5()
-                    .px_4()
-                    .py_2p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(shortcut_hint("Command Palette", SHORTCUT_COMMAND_PALETTE, mono.clone()))
-                    .child(shortcut_hint("Go to Object", SHORTCUT_GOTO_OBJECT, mono.clone()))
-                    .child(shortcut_hint("Execute", SHORTCUT_EXECUTE, mono)),
-            )
-            .child(
-                Button::new("welcome-palette-link")
-                    .ghost()
-                    .compact()
-                    .icon(Icon::empty().path("icons/search.svg"))
-                    .label("Browse all actions…")
-                    .tooltip(tooltip_with_shortcut("Open Command Palette", SHORTCUT_COMMAND_PALETTE))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenCommandPalette), cx)),
-            )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quick_action_card(
+    id: &'static str,
+    icon_path: &'static str,
+    title: &'static str,
+    shortcut: Option<&'static str>,
+    description: &'static str,
+    is_dark: bool,
+    surface: gpui::Hsla,
+    hover_bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    muted: gpui::Hsla,
+    mono: SharedString,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let ink = brutal_ink(is_dark);
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_w(px(200.0))
+        .p_4()
+        .gap_2()
+        .rounded(px(4.0))
+        .border_2()
+        .border_color(ink)
+        .bg(surface)
+        .shadow(brutal_shadow(is_dark, 3.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::empty().path(icon_path).small().text_color(fg))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(fg)
+                                .child(title),
+                        ),
+                )
+                .when_some(shortcut, |this, key| {
+                    this.child(Kbd::label(key).font_family(mono))
+                }),
+        )
+        .child(div().text_xs().text_color(muted).child(description))
 }
 
 fn shortcut_hint(label: &'static str, key: &'static str, mono: SharedString) -> impl IntoElement {
     h_flex()
         .gap_1p5()
         .items_center()
-        .child(label)
+        .child(div().font_weight(gpui::FontWeight::MEDIUM).child(label))
         .child(Kbd::label(key).font_family(mono))
 }

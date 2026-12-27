@@ -52,5 +52,6 @@ pub use shell::{
 };
 pub use sync::identifier_at_offset;
 pub use theme::{
-    PaletteColors, RudmesPalette, ThemePreset, apply_rudmes_theme, apply_theme_preset, tabular_nums,
+    PaletteColors, RudmesPalette, ThemePreset, apply_rudmes_theme, apply_theme_preset, brutal_ink,
+    brutal_shadow, brutal_tint, brutal_yellow, tabular_nums,
 };

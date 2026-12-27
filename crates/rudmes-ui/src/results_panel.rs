@@ -1,7 +1,7 @@
 //! Bottom-drawer Query Results panel (`P2-09`) supporting multiple result tabs,
 //! Pin/Rename tab, separate exec/fetch timings, affected rows, and error-to-line jump.
 
-use crate::theme::tabular_nums;
+use crate::theme::{brutal_ink, brutal_shadow, brutal_tint, tabular_nums};
 use gpui::{
     App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement, Render, SharedString, Styled, UniformListScrollHandle, Window, div,
@@ -224,6 +224,9 @@ impl Panel for ResultsPanel {
 impl Render for ResultsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let is_dark = theme.mode.is_dark();
+        let ink = brutal_ink(is_dark);
+        let tint = brutal_tint(is_dark);
         let mono = theme.mono_font_family.clone();
 
         let Some(active) = self.tabs.get(self.active_ix).cloned() else {
@@ -232,18 +235,43 @@ impl Render for ResultsPanel {
                 .bg(theme.sidebar)
                 .items_center()
                 .justify_center()
-                .gap_1p5()
+                .px_6()
+                .py_4()
                 .child(
-                    Icon::empty()
-                        .path("icons/layout-dashboard.svg")
-                        .small()
-                        .text_color(theme.muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Run a SQL statement (⌘↩) to stream results here."),
+                    v_flex()
+                        .max_w(px(400.0))
+                        .px_5()
+                        .py_4()
+                        .gap_1p5()
+                        .rounded(px(4.0))
+                        .border_2()
+                        .border_color(ink)
+                        .bg(tint)
+                        .shadow(brutal_shadow(is_dark, 3.0))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::empty()
+                                        .path("icons/layout-dashboard.svg")
+                                        .small()
+                                        .text_color(theme.foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(theme.foreground)
+                                        .child("No query results yet"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Open a SQL Console (⌘T) and press ⌘↩ to stream rows here."),
+                        ),
                 )
                 .into_any_element();
         };
@@ -253,14 +281,14 @@ impl Render for ResultsPanel {
             .px_2()
             .py_1()
             .gap_1()
-            .border_b_1()
-            .border_color(theme.border)
+            .border_b_2()
+            .border_color(ink)
             .bg(theme.tab_bar)
             .items_center()
             .children(self.tabs.iter().enumerate().map(|(ix, t)| {
                 let is_active = ix == self.active_ix;
                 let lbl = if t.pinned {
-                    format!("📌 {}", t.title)
+                    format!("[PIN] {}", t.title)
                 } else {
                     t.title.clone()
                 };
@@ -359,10 +387,12 @@ impl Render for ResultsPanel {
                     h_flex()
                         .m_3()
                         .p_3()
-                        .rounded_md()
-                        .border_1()
+                        .rounded(px(4.0))
+                        .border_2()
                         .border_color(theme.danger)
-                        .gap_2()
+                        .bg(theme.background)
+                        .shadow(brutal_shadow(is_dark, 3.0))
+                        .gap_2p5()
                         .items_center()
                         .child(
                             Icon::empty()

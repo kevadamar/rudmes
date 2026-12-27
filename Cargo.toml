@@ -62,9 +62,10 @@ rudmes-ui = { path = "crates/rudmes-ui" }
 
 # UI (verified versions, see docs/02 §2)
 gpui = "=0.3.0"
-# `runtime_shaders` avoids requiring the optional Xcode MetalToolchain CLI component
-# during build; precompiled shaders can be re-enabled once MetalToolchain is installed.
-gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
+# `font-kit` enables AppleTextSystem (CoreText glyph shaping & rasterization) on macOS;
+# `wayland` + `x11` enable Linux desktop backends; `runtime_shaders` avoids requiring
+# the optional Xcode MetalToolchain CLI component during build.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 gpui-component = { version = "=1.1.0", features = ["tree-sitter-sql"] }
 gpui-kit-assets = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "bundled"] }
 
@@ -158,13 +159,21 @@ undocumented_unsafe_blocks = "deny"
 all = { level = "warn", priority = -1 }
 
 [profile.release]
-opt-level = 3
+# Optimize binary size for cold-start I/O & < 45 MiB default binary budget while
+# keeping hot SQL/grid inner loops at full -O3 below.
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
 debug = false
 incremental = false
+
+[profile.release.package.rudmes-grid]
+opt-level = 3
+
+[profile.release.package.rudmes-sql]
+opt-level = 3
 
 [profile.dev]
 debug = "line-tables-only"
