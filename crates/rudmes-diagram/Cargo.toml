@@ -1,0 +1,18 @@
+[package]
+name = "rudmes-diagram"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rudmes-core.workspace = true
+rudmes-storage.workspace = true
+rudmes-grid.workspace = true
+wkt.workspace = true
+geo.workspace = true
+serde.workspace = true
