@@ -1,0 +1,21 @@
+rudmes
+Copyright 2026 kevadamar and rudmes contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+---
+
+Third-Party Vendored Components
+
+This repository vendors and applies minimal Rust 1.97.1 stability compatibility
+patches (replacing unstable `str::trim_prefix` and `mem::DropGuard` APIs with
+stable equivalents) to the following Apache-2.0 licensed crates under `vendor/`:
+
+- `gpui` (0.3.0)
+- `gpui-macros` (0.3.0)
+- `gpui-pre-macros` (0.3.0)
+- `gpui_platform_macos` (0.3.0)
+
+Copyright 2022 - 2025 Zed Industries, Inc.
+Licensed under the Apache License, Version 2.0.
+Original license texts are preserved in each crate's `vendor/<crate>/LICENSE-APACHE`.
