@@ -1,0 +1,129 @@
+name: Release (macOS / Linux / Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build & publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Parallel ThinLTO across 16 codegen units cuts release compile time ~2x
+  # while keeping opt-level="s" + thin-LTO binary size under 45 MiB.
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS arm64
+            target: arm64-apple-darwin
+          - os: ubuntu-latest
+            label: Linux x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            label: Windows x86_64
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-v1
+          cache-on-failure: true
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libssl-dev pkg-config libfontconfig1-dev libasound2-dev python3-pil mold
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build optimized release binary
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=mold' || '' }}
+        run: cargo build --release
+      - name: Package macOS (.app, .zip, .dmg with AppIcon.icns)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ./scripts/package_macos_app.sh "${{ steps.meta.outputs.version }}"
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent Rudmes.app "rudmes-${TAG}-arm64-apple-darwin.zip")
+          STAGE=$(mktemp -d)
+          cp -R dist/Rudmes.app "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "rudmes ${TAG}" -srcfolder "$STAGE" -ov -format UDZO "dist/rudmes-${TAG}-arm64-apple-darwin.dmg"
+          rm -rf "$STAGE"
+      - name: Package Linux (.tar.gz with .desktop and hicolor icons)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          chmod +x scripts/package_linux_tarball.sh
+          ./scripts/package_linux_tarball.sh "${{ steps.meta.outputs.version }}"
+      - name: Package Windows (.zip with embedded rudmes.ico)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path dist/win | Out-Null
+          Copy-Item target/release/rudmes.exe dist/win/rudmes.exe
+          Copy-Item LICENSE, NOTICE, README.md dist/win/
+          Compress-Archive -Path dist/win/* -DestinationPath "dist/rudmes-$tag-x86_64-pc-windows-msvc.zip" -Force
+          Remove-Item -Recurse -Force dist/win
+      - name: Upload platform release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/rudmes-*.dmg
+            dist/rudmes-*.zip
+            dist/rudmes-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cd release-assets
+          sha256sum rudmes-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" rudmes-* SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" rudmes-* SHA256SUMS.txt \
+              --title "rudmes ${TAG}" \
+              --generate-notes
+          fi

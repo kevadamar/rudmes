@@ -3,6 +3,8 @@
 set -euo pipefail
 
 APP_NAME="Rudmes"
+VERSION="${1:-0.1.0}"
+VERSION="${VERSION#v}"
 BUNDLE_DIR="dist/${APP_NAME}.app"
 CONTENTS="${BUNDLE_DIR}/Contents"
 MACOS_DIR="${CONTENTS}/MacOS"
@@ -22,7 +24,7 @@ if [[ -f "assets/AppIcon.icns" ]]; then
   cp "assets/AppIcon.icns" "${CONTENTS}/Resources/AppIcon.icns"
 fi
 
-cat > "${CONTENTS}/Info.plist" << 'EOF'
+cat > "${CONTENTS}/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -30,8 +32,8 @@ cat > "${CONTENTS}/Info.plist" << 'EOF'
   <key>CFBundleName</key><string>rudmes</string>
   <key>CFBundleDisplayName</key><string>rudmes</string>
   <key>CFBundleIdentifier</key><string>dev.rudmes.desktop</string>
-  <key>CFBundleVersion</key><string>0.1.0</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleExecutable</key><string>rudmes</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>

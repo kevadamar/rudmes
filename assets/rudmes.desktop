@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=rudmes
+GenericName=Database Management Workbench
+Comment=Native Rust & GPUI database workbench for PostgreSQL, MySQL, SQLite, and more
+Exec=rudmes %F
+Icon=rudmes
+Terminal=false
+Categories=Development;Database;IDE;
+StartupNotify=true
+StartupWMClass=rudmes
+MimeType=application/sql;application/x-sqlite3;text/csv;text/tab-separated-values;application/json;

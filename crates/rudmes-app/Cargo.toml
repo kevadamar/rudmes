@@ -73,3 +73,6 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 parking_lot.workspace = true
 mimalloc = "3.7.3"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

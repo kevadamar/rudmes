@@ -11,6 +11,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   verify:
@@ -25,6 +26,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-v3
+          cache-on-failure: true
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
         run: |
@@ -32,12 +36,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libssl-dev pkg-config libfontconfig1-dev libasound2-dev
+            libssl-dev pkg-config libfontconfig1-dev libasound2-dev mold
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=mold' || '' }}
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit & integration tests
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=mold' || '' }}
         run: cargo test --workspace
-      - name: Release build (default)
-        run: cargo build --release
+      - name: Build desktop binary (reuses cached dev deps)
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=mold' || '' }}
+        run: cargo build --bin rudmes
