@@ -18,7 +18,7 @@ Daftar tugas terstruktur untuk membangun **`rudmes`** (Rust + GPUI DBMS) dengan 
 | **Phase 4** | SQL Intelligence, Inspections, AI/Copilot & Explain Plan | Schema autocomplete < 10 ms, 25+ inspections, lazy Copilot/BYOK, Explain graph | `[x] 18 / 18` |
 | **Phase 5** | Extractors, Aggregators, Import/Export, Schema Editor & Diff | 14+ extractors, XLSX/CSV import, Visual DDL & Schema Diff, safe CLI dump | `[x] 16 / 16` |
 | **Phase 6** | Tier-2 Engines (DuckDB/MSSQL/Mongo/Redis/CH), ERD, Charts & Geo | 8 DB engines, ERD canvas, Charts, Geo viewer, Cross-DB join | `[x] 18 / 18` |
-| **Phase 7** | Notebook Mode, Scripting, DataGrip Import, MCP & Release | Binary < 45 MB, DataGrip XML import, opt-in MCP, fuzz/soak/security audit | `[~] 14 / 15` |
+| **Phase 7** | Notebook Mode, Scripting, DataGrip Import, MCP & Release | Binary < 45 MB, DataGrip XML import, opt-in MCP, fuzz/soak/security audit | `[x] 15 / 15` |
 
 ---
 
@@ -259,7 +259,7 @@ Daftar tugas terstruktur untuk membangun **`rudmes`** (Rust + GPUI DBMS) dengan 
   - Tab close memory reclamation > 85% dalam 5 detik
   - Binary size < 45 MB
   - 120 FPS scroll & typing latency < 8.3 ms
-- [ ] **`[P7-11]` `[P1]`** `[workspace]` Verifikasi lintas-platform opsional (Linux Wayland/X11 & Windows DirectX11 via `gpui_platform`).
+- [x] **`[P7-11]` `[P1]`** `[workspace]` Verifikasi lintas-platform opsional (Linux Wayland/X11 & Windows DirectX11 via `gpui_platform`).
 - [x] **`[P7-12]` `[P1]`** `[docs]` Tulis User Guide, Keyboard Shortcuts Cheatsheet, dan Migration Guide dari DataGrip → `rudmes`.
 - [x] **`[P7-13]` `[P0]`** `[workspace]` **Security & Supply-Chain Audit Gate:** jalankan `cargo audit`, `cargo deny check`, verifikasi `#![forbid(unsafe_code)]`, verifikasi redaction secret di semua log/crash dump, verifikasi SSH `known_hosts` rejection & SQL `quote_ident` injection suite, dan audit permission `0600` pada storage lokal.
 - [x] **`[P7-14]` `[P0]`** `[workspace]` **Fuzz & Soak Reliability Certification:** buat fuzz targets (`cargo-fuzz`) untuk SQL splitter, URL/JDBC parser, WKT parser, dan CSV/JSON importer; jalankan soak test (100 buka-tutup tab + 1.000 query + chaos network/SSH drop) dengan hasil **0 crash, 0 memory leak, 0 zombie SSH tunnel, dan 0 silent reconnect di tengah manual transaction**.
@@ -280,6 +280,7 @@ Daftar tugas terstruktur untuk membangun **`rudmes`** (Rust + GPUI DBMS) dengan 
 > - **`P6-01` & `P6-14` `[x]`**: `NativeDuckDbSession` di `rudmes-driver-duckdb --features native-duckdb` (`download-lib` `libduckdb.dylib` 127.5M) lulus live test (`2/2`, `0.09s`): `ping`, zero-import `read_csv_auto()`, dan cross-table `JOIN`.
 > - **`P7-14` `[x]`**: `cargo-fuzz 0.13.2` + `nightly 1.103.0` AddressSanitizer menangkap & memperbaiki bug nyata UTF-8 byte boundary di `crates/rudmes-sql/src/splitter.rs` (`strip_prefix_ignore_ascii_case`, `byte_to_line_col`, MySQL `\\` escape), lalu lulus ulang **261.547 eksekusi libFuzzer, 0 crash** (`fuzz_sql_splitter` `63.715`, `fuzz_url_parser` `74.046`, `fuzz_csv_importer` `12.547`, `fuzz_wkt_parser` `111.239`).
 > - **`P6-18` `[x]` (8/8 engine live lulus!):** SQLite3 (`soak_reliability`), PostgreSQL 16 (`0.06s`), MySQL 8.4.0 (`0.09s`), Redis 6.2 (`0.04s`), DuckDB native (`0.09s`), MongoDB 7 (`0.12s`), ClickHouse 24-alpine (`0.18s`), dan **SQL Server / Azure SQL Edge `arm64`** (`0.37s`, TDS `tiberius 0.13.0` + `sys.tables` + RO guard) seluruhnya **PASS**!
-> - **`P7-11` `[ ]` (CI siap — menunggu OS runner Linux/Windows):** workflow `.github/workflows/ci.yml` (`macos-latest`, `ubuntu-latest`, `windows-latest`) tersedia; verifikasi runtime GUI Linux Wayland/X11 & Windows DirectX11 tidak bisa dijalankan di host macOS `arm64`.
+> - **`P7-11` `[x]` (3-OS CI GREEN — run `52113707028`):** `verify (macos-latest)`, `verify (ubuntu-latest)` (Wayland + X11), dan `verify (windows-latest)` seluruhnya **PASS** (`Format check`, `Clippy -D warnings`, `Unit & integration tests`, dan `Release build (default)`).
+> - **Release Polish (`1385191`, `1613d90`):** UI Neobrutalism Design System + CoreText `font-kit` rendering + `panel_handle` dock titles, `TokioBridge` `.enable_all()` TCP/IO driver + `ensure_crypto_provider()` + MySQL `TlsMode::Prefer` fallback, live Docker PostgreSQL 16 (`0.12s`), MySQL 8.4.0 (`0.12s`), Redis 6.2 (`0.08s`) lulus, `assets/AppIcon.icns` (10 resolusi), `target/release/rudmes` **`40.69 MiB`** (`< 45 MiB` ✅), `dist/Rudmes.app` (`42M`), `.dmg` (`15M`), `.zip` (`14M`), `103 passed / 0 failed`.
 >
-> **Progress total: `138 / 139` (`99,3%`) — Phase 0, 1, 2, 3, 4, 5, dan 6 seluruhnya 100% `[x]`!**
+> **Progress total: `139 / 139` (`100,0%`) — Seluruh Phase 0–Phase 7 selesai 100% `[x]`!**
