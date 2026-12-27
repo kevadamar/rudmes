@@ -1,0 +1,75 @@
+[package]
+name = "rudmes-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+default-run = "rudmes"
+
+[features]
+default = []
+# Tier-2 engines stay optional so the default release binary remains `< 45 MiB`.
+tier2-duckdb = ["dep:rudmes-driver-duckdb", "rudmes-driver-duckdb/native-duckdb"]
+tier2-mssql = ["dep:rudmes-driver-mssql"]
+tier2-mongo = ["dep:rudmes-driver-mongo"]
+tier2-redis = ["dep:rudmes-driver-redis"]
+tier2-clickhouse = ["dep:rudmes-driver-clickhouse"]
+tier3-all = ["dep:rudmes-driver-tier3", "rudmes-driver-tier3/all-tier3"]
+ai = ["dep:rudmes-ai"]
+tier2-all = ["tier2-duckdb", "tier2-mssql", "tier2-mongo", "tier2-redis", "tier2-clickhouse"]
+
+[[bin]]
+name = "rudmes"
+path = "src/main.rs"
+
+[lints.rust]
+# Only `src/memory.rs` is allowed to opt in to small, documented macOS FFI blocks.
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+undocumented_unsafe_blocks = "deny"
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+rudmes-core.workspace = true
+rudmes-crypto.workspace = true
+rudmes-ssh.workspace = true
+rudmes-storage.workspace = true
+rudmes-driver.workspace = true
+rudmes-driver-sqlite.workspace = true
+rudmes-driver-postgres.workspace = true
+rudmes-driver-mysql.workspace = true
+rudmes-driver-duckdb = { workspace = true, optional = true }
+rudmes-driver-mssql = { workspace = true, optional = true }
+rudmes-driver-mongo = { workspace = true, optional = true }
+rudmes-driver-redis = { workspace = true, optional = true }
+rudmes-driver-clickhouse = { workspace = true, optional = true }
+rudmes-driver-tier3 = { workspace = true, optional = true }
+rudmes-ai = { workspace = true, optional = true }
+rudmes-introspect.workspace = true
+rudmes-grid.workspace = true
+rudmes-ui.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-component.workspace = true
+gpui-kit-assets.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+parking_lot.workspace = true
+mimalloc = "3.7.3"

@@ -1,0 +1,915 @@
+//! Multi-tab SQL Query Console (`P2-01`, `P2-04`, `P2-05`, `P2-08`, `P2-12`,
+//! `P2-14`, `P2-15`, `P2-16`) built on `gpui_component`'s Rope `EditorState`
+//! with Tree-sitter SQL highlighting, folding, undo/redo, search, and
+//! crash-safe 2-second debounced draft persistence.
+
+use crate::actions::{
+    CancelQuery, CommitChanges, ExecuteQuery, FormatSql, RollbackChanges, RunScript,
+    SHORTCUT_CANCEL, SHORTCUT_COMMIT, SHORTCUT_EXECUTE, ToggleBookmark, ToggleTxMode,
+    tooltip_with_shortcut,
+};
+use crate::theme::{hex_to_hsla, tabular_nums};
+use gpui::{
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement, Render, SharedString, Styled,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::dock::{BasePanel, Panel, PanelEvent};
+use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
+use gpui_component::input::{Editor, EditorState, InputEvent, Position};
+use gpui_component::theme::ActiveTheme as _;
+use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
+use rudmes_core::{DataSourceConfig, DataSourceId, DialectId};
+use rudmes_storage::StateStore;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Callback invoked when the user runs SQL from a console tab.
+pub type RunSqlCb =
+    Rc<dyn Fn(String, String, Option<DataSourceConfig>, bool, &mut Window, &mut App)>;
+pub type CancelDsCb = Rc<dyn Fn(DataSourceId, &mut App)>;
+pub type TxActionCb = Rc<dyn Fn(DataSourceConfig, &mut App)>;
+pub type BookmarkLineCb = Rc<dyn Fn(String, Option<DataSourceId>, u32, &mut App)>;
+pub type CycleDsCb = Rc<dyn Fn(Option<DataSourceId>) -> Option<DataSourceConfig>>;
+pub type ExplainSqlCb = Rc<dyn Fn(String, Option<DataSourceConfig>, bool, &mut Window, &mut App)>;
+pub type AnalyzeSqlCb = Rc<dyn Fn(String, String, Option<DataSourceConfig>, &mut App)>;
+pub type ConsolePopupCb =
+    Rc<dyn Fn(String, String, usize, Option<DataSourceConfig>, &mut Window, &mut App)>;
+pub type GhostRequestCb = Rc<dyn Fn(String, String, usize, Option<DataSourceConfig>, &mut App)>;
+
+/// Callbacks wired by [`crate::WorkspaceShell`] into each SQL console tab.
+#[derive(Clone, Default)]
+pub struct ConsoleCallbacks {
+    pub on_run_sql: Option<RunSqlCb>,
+    pub on_cancel: Option<CancelDsCb>,
+    pub on_begin_tx: Option<TxActionCb>,
+    pub on_commit: Option<TxActionCb>,
+    pub on_rollback: Option<TxActionCb>,
+    pub on_bookmark: Option<BookmarkLineCb>,
+    pub on_cycle_ds: Option<CycleDsCb>,
+    pub on_explain: Option<ExplainSqlCb>,
+    pub on_analyze: Option<AnalyzeSqlCb>,
+    pub on_complete: Option<ConsolePopupCb>,
+    pub on_intentions: Option<ConsolePopupCb>,
+    pub on_templates: Option<ConsolePopupCb>,
+    pub on_ghost_request: Option<GhostRequestCb>,
+}
+
+impl std::fmt::Debug for ConsoleCallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleCallbacks").finish_non_exhaustive()
+    }
+}
+
+/// Dockable SQL editor tab backed by a Rope buffer and Tree-sitter SQL highlighter.
+pub struct SqlConsolePanel {
+    tab_id: String,
+    title: SharedString,
+    editor: Entity<EditorState>,
+    data_source: Option<DataSourceConfig>,
+    active_schema: Option<String>,
+    file_path: Option<String>,
+    auto_commit: bool,
+    in_transaction: bool,
+    running: bool,
+    param_cache: HashMap<String, String>,
+    use_parameters: bool,
+    ghost: crate::ai_overlay::GhostTextState,
+    state_store: Option<StateStore>,
+    save_gen: Arc<AtomicU64>,
+    ghost_gen: Arc<AtomicU64>,
+    callbacks: ConsoleCallbacks,
+    _sub: Subscription,
+}
+
+impl std::fmt::Debug for SqlConsolePanel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlConsolePanel")
+            .field("tab_id", &self.tab_id)
+            .field("title", &self.title)
+            .field("auto_commit", &self.auto_commit)
+            .field("in_transaction", &self.in_transaction)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqlConsolePanel {
+    /// Creates a new SQL console tab with optional initial text and bound data source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tab_id: String,
+        title: String,
+        initial_sql: String,
+        data_source: Option<DataSourceConfig>,
+        file_path: Option<String>,
+        state_store: Option<StateStore>,
+        callbacks: ConsoleCallbacks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .line_number(true)
+                .searchable(true)
+                .default_value(initial_sql)
+        });
+
+        let save_gen = Arc::new(AtomicU64::new(0));
+        let ghost_gen = Arc::new(AtomicU64::new(0));
+        let sub = cx.subscribe(&editor, |this, ed, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = ed.read(cx).value().to_string();
+                let cursor = ed.read(cx).cursor();
+                this.schedule_draft_save(text.clone(), cx);
+                this.schedule_ghost_request(text.clone(), cursor, cx);
+                if let Some(cb) = &this.callbacks.on_analyze {
+                    cb(this.tab_id.clone(), text, this.data_source.clone(), cx);
+                }
+            }
+        });
+
+        let auto_commit = data_source.as_ref().is_none_or(|d| d.auto_commit);
+        let active_schema = data_source.as_ref().map(|d| match d.dialect {
+            DialectId::Sqlite => "main".to_string(),
+            DialectId::MySql | DialectId::MariaDb => {
+                d.database.clone().unwrap_or_else(|| "default".to_string())
+            }
+            _ => "public".to_string(),
+        });
+
+        Self {
+            tab_id,
+            title: SharedString::from(title),
+            editor,
+            data_source,
+            active_schema,
+            file_path,
+            auto_commit,
+            in_transaction: false,
+            running: false,
+            param_cache: HashMap::new(),
+            use_parameters: true,
+            ghost: crate::ai_overlay::GhostTextState::default(),
+            state_store,
+            save_gen,
+            ghost_gen,
+            callbacks,
+            _sub: sub,
+        }
+    }
+
+    #[must_use]
+    pub fn tab_id(&self) -> &str {
+        &self.tab_id
+    }
+
+    #[must_use]
+    pub fn data_source(&self) -> Option<&DataSourceConfig> {
+        self.data_source.as_ref()
+    }
+
+    #[must_use]
+    pub fn file_path(&self) -> Option<&str> {
+        self.file_path.as_deref()
+    }
+
+    #[must_use]
+    pub fn param_cache(&self) -> &HashMap<String, String> {
+        &self.param_cache
+    }
+
+    pub fn update_param_cache(&mut self, values: HashMap<String, String>) {
+        self.param_cache.extend(values);
+    }
+
+    #[must_use]
+    pub const fn use_parameters(&self) -> bool {
+        self.use_parameters
+    }
+
+    #[must_use]
+    pub const fn auto_commit(&self) -> bool {
+        self.auto_commit
+    }
+
+    #[must_use]
+    pub const fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
+    pub fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        self.running = running;
+        cx.notify();
+    }
+
+    pub fn set_in_transaction(&mut self, in_tx: bool, cx: &mut Context<Self>) {
+        self.in_transaction = in_tx;
+        cx.notify();
+    }
+
+    pub fn set_data_source(&mut self, ds: Option<DataSourceConfig>, cx: &mut Context<Self>) {
+        self.auto_commit = ds.as_ref().is_none_or(|d| d.auto_commit);
+        self.active_schema = ds.as_ref().map(|d| match d.dialect {
+            DialectId::Sqlite => "main".to_string(),
+            DialectId::MySql | DialectId::MariaDb => {
+                d.database.clone().unwrap_or_else(|| "default".to_string())
+            }
+            _ => "public".to_string(),
+        });
+        self.data_source = ds;
+        cx.notify();
+    }
+
+    /// Replaces the entire editor text (e.g. paste from Query History or DDL).
+    pub fn set_sql_text(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |ed, cx| {
+            ed.set_value(sql.clone(), window, cx);
+        });
+        self.schedule_draft_save(sql, cx);
+        cx.notify();
+    }
+
+    /// Formats the active SQL buffer in-place (`Cmd+Alt+L`, `P4-11`).
+    pub fn format_buffer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.editor.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
+        let formatted = rudmes_sql::format_sql(&raw, &rudmes_sql::FormatOptions::default());
+        self.set_sql_text(formatted, window, cx);
+    }
+
+    /// Returns the caret byte offset inside the active Rope buffer.
+    #[must_use]
+    pub fn cursor_offset(&self, cx: &App) -> usize {
+        self.editor.read(cx).cursor()
+    }
+
+    /// Returns the full SQL text currently in the editor buffer.
+    #[must_use]
+    pub fn sql_text(&self, cx: &App) -> String {
+        self.editor.read(cx).value().to_string()
+    }
+
+    /// Displays an inline opt-in AI ghost-text completion suggestion (`P4-16`).
+    pub fn set_ghost_suggestion(
+        &mut self,
+        text: impl Into<String>,
+        provider: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.ghost.show(text, provider);
+        cx.notify();
+    }
+
+    /// Appends or inserts a snippet into the active SQL console.
+    pub fn append_snippet(&mut self, snippet: String, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.editor.read(cx).value().to_string();
+        let next = if cur.is_empty() || cur.ends_with('\n') || cur.ends_with(' ') {
+            format!("{cur}{snippet}")
+        } else {
+            format!("{cur} {snippet}")
+        };
+        self.set_sql_text(next, window, cx);
+    }
+
+    /// Moves the caret to a 1-indexed `(line, column)` and optionally attaches a diagnostic underline.
+    pub fn jump_to_error(
+        &mut self,
+        line: u32,
+        column: u32,
+        message: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let zero_line = line.saturating_sub(1);
+        let zero_col = column.saturating_sub(1);
+        let pos = Position::new(zero_line, zero_col);
+        self.editor.update(cx, |ed, cx| {
+            ed.set_cursor_position(pos, window, cx);
+            if let Some(msg) = message
+                && let Some(diags) = ed.diagnostics_mut()
+            {
+                diags.clear();
+                let end_pos = Position::new(zero_line, zero_col.saturating_add(8));
+                diags.push(
+                    Diagnostic::new(pos..end_pos, msg).with_severity(DiagnosticSeverity::Error),
+                );
+            }
+            ed.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Clears inline error diagnostics before a fresh run.
+    pub fn clear_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |ed, _| {
+            if let Some(diags) = ed.diagnostics_mut() {
+                diags.clear();
+            }
+        });
+    }
+
+    /// Returns the selected text if non-empty, otherwise the full script or statement at caret.
+    pub fn extract_sql_to_run(&self, entire_script: bool, cx: &App) -> String {
+        let ed = self.editor.read(cx);
+        let full = ed.value().to_string();
+        if entire_script {
+            return full;
+        }
+        let selected = ed.selected_text().to_string();
+        if !selected.trim().is_empty() {
+            return selected;
+        }
+        let dialect = self
+            .data_source
+            .as_ref()
+            .map_or(DialectId::GenericSql, |d| d.dialect);
+        let cursor = ed.cursor();
+        rudmes_sql::statement_at_offset(&full, cursor, dialect)
+            .map(|s| s.sql)
+            .unwrap_or(full)
+    }
+
+    /// Returns the 1-indexed line number of the caret.
+    #[must_use]
+    pub fn current_line(&self, cx: &App) -> u32 {
+        let ed = self.editor.read(cx);
+        let cursor = ed.cursor();
+        let text = ed.value();
+        let end = cursor.min(text.len());
+        text[..end].bytes().filter(|&b| b == b'\n').count() as u32 + 1
+    }
+
+    fn schedule_draft_save(&self, content: String, cx: &mut Context<Self>) {
+        let Some(store) = self.state_store.clone() else {
+            return;
+        };
+        let generation = self.save_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_check = self.save_gen.clone();
+        let tab_id = self.tab_id.clone();
+        let title = self.title.to_string();
+        let ds_id = self.data_source.as_ref().map(|d| d.id.to_string());
+
+        cx.spawn(async move |_, cx| {
+            // 2-second debounce for crash-safe continuous draft persistence (P2-16).
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            if gen_check.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            if let Err(err) = store.save_draft(&tab_id, &title, &content, ds_id.as_deref()) {
+                tracing::warn!(error = %err, "draft auto-save failed");
+            }
+        })
+        .detach();
+    }
+
+    fn schedule_ghost_request(&mut self, text: String, cursor: usize, cx: &mut Context<Self>) {
+        let Some(cb) = self.callbacks.on_ghost_request.clone() else {
+            return;
+        };
+        let generation = self.ghost_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_check = self.ghost_gen.clone();
+        let tab_id = self.tab_id.clone();
+        let ds = self.data_source.clone();
+
+        cx.spawn(async move |_, cx| {
+            // 250 ms debounce avoids spamming AI/LSP while typing (`P4-16`).
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            if gen_check.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            cx.update(|cx| {
+                cb(tab_id, text, cursor, ds, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_run(&mut self, entire_script: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_diagnostics(cx);
+        let sql = self.extract_sql_to_run(entire_script, cx);
+        if sql.trim().is_empty() {
+            return;
+        }
+        if let Some(cb) = self.callbacks.on_run_sql.clone() {
+            let tab_id = self.tab_id.clone();
+            let ds = self.data_source.clone();
+            cb(tab_id, sql, ds, entire_script, window, cx);
+        }
+    }
+
+    fn toggle_tx_mode(&mut self, cx: &mut Context<Self>) {
+        self.auto_commit = !self.auto_commit;
+        if !self.auto_commit
+            && let Some(ds) = self.data_source.clone()
+            && let Some(cb) = &self.callbacks.on_begin_tx
+        {
+            cb(ds, cx);
+        }
+        cx.notify();
+    }
+}
+
+impl EventEmitter<PanelEvent> for SqlConsolePanel {}
+
+impl Focusable for SqlConsolePanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.read(cx).focus_handle(cx)
+    }
+}
+
+impl BasePanel for SqlConsolePanel {
+    fn panel_name(&self) -> &'static str {
+        "sql_console"
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        true
+    }
+
+    fn on_removed(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        if let Some(store) = &self.state_store {
+            let _ = store.delete_draft(&self.tab_id);
+        }
+    }
+}
+
+impl Panel for SqlConsolePanel {
+    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if self.in_transaction {
+            SharedString::from(format!("● {}", self.title))
+        } else {
+            self.title.clone()
+        }
+    }
+
+    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
+        Some(self.title.clone())
+    }
+
+    fn inner_padding(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Render for SqlConsolePanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let is_dark = theme.mode.is_dark();
+
+        let (ds_label, env_stripe) = match &self.data_source {
+            Some(ds) => {
+                let fg = hex_to_hsla(if is_dark {
+                    ds.env_tag.dark_fg_hex()
+                } else {
+                    ds.env_tag.light_fg_hex()
+                });
+                let bg = hex_to_hsla(if is_dark {
+                    ds.env_tag.dark_bg_hex()
+                } else {
+                    ds.env_tag.light_bg_hex()
+                });
+                (
+                    format!(
+                        "{} • {}",
+                        ds.name,
+                        self.active_schema.as_deref().unwrap_or("")
+                    ),
+                    Some((fg, bg, ds.env_tag.label().to_string(), ds.read_only)),
+                )
+            }
+            None => ("No Data Source".to_string(), None),
+        };
+
+        let on_cycle = self.callbacks.on_cycle_ds.clone();
+        let cur_ds_id = self.data_source.as_ref().map(|d| d.id);
+        let on_cancel = self.callbacks.on_cancel.clone();
+        let on_commit = self.callbacks.on_commit.clone();
+        let on_rollback = self.callbacks.on_rollback.clone();
+        let ds_for_tx = self.data_source.clone();
+        let on_bm = self.callbacks.on_bookmark.clone();
+
+        v_flex()
+            .id(SharedString::from(format!("console-{}", self.tab_id)))
+            .key_context("SqlConsole")
+            .size_full()
+            .bg(theme.background)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.ghost.suggestion.is_none() {
+                    return;
+                }
+                let ks = &event.keystroke;
+                if ks.key == "escape" {
+                    this.ghost.dismiss();
+                    cx.notify();
+                } else if ks.key == "tab"
+                    && !ks.modifiers.shift
+                    && let Some(text) = this.ghost.accept_all()
+                {
+                    this.append_snippet(text, window, cx);
+                } else if ks.key == "right"
+                    && ks.modifiers.platform
+                    && let Some(word) = this.ghost.accept_next_word()
+                {
+                    this.append_snippet(word, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExecuteQuery, window, cx| {
+                this.trigger_run(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunScript, window, cx| {
+                this.trigger_run(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CancelQuery, _, cx| {
+                if let (Some(ds), Some(cb)) = (&this.data_source, &this.callbacks.on_cancel) {
+                    cb(ds.id, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CommitChanges, _, cx| {
+                if let (Some(ds), Some(cb)) = (&this.data_source, &this.callbacks.on_commit) {
+                    cb(ds.clone(), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RollbackChanges, _, cx| {
+                if let (Some(ds), Some(cb)) = (&this.data_source, &this.callbacks.on_rollback) {
+                    cb(ds.clone(), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTxMode, _, cx| {
+                this.toggle_tx_mode(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBookmark, _, cx| {
+                let line = this.current_line(cx);
+                let title = this.title.to_string();
+                let ds_id = this.data_source.as_ref().map(|d| d.id);
+                if let Some(cb) = &this.callbacks.on_bookmark {
+                    cb(title, ds_id, line, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
+                this.format_buffer(window, cx);
+            }))
+            .when_some(env_stripe.clone(), |this, (fg, bg, label, ro)| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_0p5()
+                        .bg(bg)
+                        .gap_2()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .text_color(fg)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(label)
+                        .when(ro, |r| r.child("• READ-ONLY")),
+                )
+            })
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.tab_bar)
+                    .items_center()
+                    .child(
+                        Button::new(SharedString::from(format!("con-run-{}", self.tab_id)))
+                            .primary()
+                            .xsmall()
+                            .icon(Icon::empty().path("icons/play.svg"))
+                            .label(if self.running { "Running…" } else { "Run" })
+                            .tooltip(tooltip_with_shortcut(
+                                "Execute statement or selection",
+                                SHORTCUT_EXECUTE,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_run(false, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("con-script-{}", self.tab_id)))
+                            .outline()
+                            .xsmall()
+                            .label("Script")
+                            .tooltip("Execute entire SQL script (⌘⇧↩)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_run(true, window, cx);
+                            })),
+                    )
+                    .when(self.running, |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!("con-stop-{}", self.tab_id)))
+                                .outline()
+                                .xsmall()
+                                .icon(Icon::empty().path("icons/square.svg"))
+                                .label("Stop")
+                                .tooltip(tooltip_with_shortcut("Cancel query", SHORTCUT_CANCEL))
+                                .on_click(move |_, _, cx| {
+                                    if let (Some(id), Some(cb)) = (cur_ds_id, &on_cancel) {
+                                        cb(id, cx);
+                                    }
+                                }),
+                        )
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!("con-ds-{}", self.tab_id)))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::empty().path("icons/hard-drive.svg"))
+                            .label(ds_label)
+                            .tooltip("Click to switch target Data Source")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(cb) = &on_cycle {
+                                    let next = cb(cur_ds_id);
+                                    this.set_data_source(next, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("con-fmt-{}", self.tab_id)))
+                            .ghost()
+                            .xsmall()
+                            .label("Format")
+                            .tooltip("Format SQL (⌘⌥L)")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.format_buffer(w, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("con-cmp-{}", self.tab_id)))
+                            .ghost()
+                            .xsmall()
+                            .label("Complete")
+                            .tooltip("Schema-aware autocomplete & smart FK JOIN ON")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if let Some(cb) = this.callbacks.on_complete.clone() {
+                                    let full = this.editor.read(cx).value().to_string();
+                                    let off = this.cursor_offset(cx);
+                                    cb(
+                                        this.tab_id.clone(),
+                                        full,
+                                        off,
+                                        this.data_source.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("con-int-{}", self.tab_id)))
+                            .ghost()
+                            .xsmall()
+                            .label("Fixes")
+                            .tooltip("Quick-Fix Intentions (⌥↩)")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if let Some(cb) = this.callbacks.on_intentions.clone() {
+                                    let sql = this.extract_sql_to_run(false, cx);
+                                    let off = this.cursor_offset(cx);
+                                    cb(
+                                        this.tab_id.clone(),
+                                        sql,
+                                        off,
+                                        this.data_source.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("con-tpl-{}", self.tab_id)))
+                            .ghost()
+                            .xsmall()
+                            .label("Templates")
+                            .tooltip("Insert SQL live template (14 built-in)")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if let Some(cb) = this.callbacks.on_templates.clone() {
+                                    let full = this.editor.read(cx).value().to_string();
+                                    let off = this.cursor_offset(cx);
+                                    cb(
+                                        this.tab_id.clone(),
+                                        full,
+                                        off,
+                                        this.data_source.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("con-exp-{}", self.tab_id)))
+                            .ghost()
+                            .xsmall()
+                            .label("Explain")
+                            .tooltip("Show EXPLAIN plan tree")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                let sql = this.extract_sql_to_run(false, cx);
+                                if !sql.trim().is_empty()
+                                    && let Some(cb) = this.callbacks.on_explain.clone()
+                                {
+                                    cb(sql, this.data_source.clone(), false, w, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("con-anl-{}", self.tab_id)))
+                            .ghost()
+                            .xsmall()
+                            .label("Analyze")
+                            .tooltip("Run EXPLAIN ANALYZE plan")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                let sql = this.extract_sql_to_run(false, cx);
+                                if !sql.trim().is_empty()
+                                    && let Some(cb) = this.callbacks.on_explain.clone()
+                                {
+                                    cb(sql, this.data_source.clone(), true, w, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .ml_auto()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(SharedString::from(format!("con-tx-{}", self.tab_id)))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if self.auto_commit {
+                                        "Tx: Auto"
+                                    } else {
+                                        "Tx: Manual"
+                                    })
+                                    .tooltip("Toggle Auto-commit / Manual transaction mode")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_tx_mode(cx);
+                                    })),
+                            )
+                            .when(!self.auto_commit || self.in_transaction, |this| {
+                                let ds_c = ds_for_tx.clone();
+                                let ds_r = ds_for_tx.clone();
+                                let cb_c = on_commit.clone();
+                                let cb_r = on_rollback.clone();
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "con-commit-{}",
+                                        self.tab_id
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .label("Commit")
+                                    .tooltip(tooltip_with_shortcut(
+                                        "Commit transaction",
+                                        SHORTCUT_COMMIT,
+                                    ))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            if let (Some(ds), Some(cb)) = (&ds_c, &cb_c) {
+                                                cb(ds.clone(), cx);
+                                            }
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "con-rb-{}",
+                                        self.tab_id
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Rollback")
+                                    .tooltip("Rollback transaction")
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            if let (Some(ds), Some(cb)) = (&ds_r, &cb_r) {
+                                                cb(ds.clone(), cx);
+                                            }
+                                        },
+                                    ),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "con-param-{}",
+                                    self.tab_id
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .label(if self.use_parameters {
+                                    "Params: ON"
+                                } else {
+                                    "Params: OFF"
+                                })
+                                .tooltip(
+                                    "Enable/disable parameter extraction (:name, $1, ?, ${var})",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.use_parameters = !this.use_parameters;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("con-bm-{}", self.tab_id)))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::empty().path("icons/star.svg"))
+                                    .tooltip("Bookmark current SQL line (⌘F3)")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(cb) = &on_bm {
+                                            cb(
+                                                this.title.to_string(),
+                                                cur_ds_id,
+                                                this.current_line(cx),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .font_family(theme.mono_font_family.clone())
+                    .font_features(tabular_nums())
+                    .child(Editor::new(&self.editor).bordered(false).appearance(false)),
+            )
+            .when_some(self.ghost.suggestion.clone(), |d, suggestion| {
+                let provider = self.ghost.provider_label;
+                d.child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .px_2()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .bg(theme.muted)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.primary)
+                                .child(format!("AI ({provider}):")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(suggestion.replace('\n', " ")),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("gh-acc-{}", self.tab_id)))
+                                .primary()
+                                .xsmall()
+                                .label("Accept (Tab)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(text) = this.ghost.accept_all() {
+                                        this.append_snippet(text, window, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("gh-word-{}", self.tab_id)))
+                                .outline()
+                                .xsmall()
+                                .label("Word (⌘→)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(word) = this.ghost.accept_next_word() {
+                                        this.append_snippet(word, window, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("gh-esc-{}", self.tab_id)))
+                                .ghost()
+                                .xsmall()
+                                .label("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ghost.dismiss();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+    }
+}

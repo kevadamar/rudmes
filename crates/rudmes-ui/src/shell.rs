@@ -1,0 +1,2571 @@
+//! Main dockable workspace shell wiring Explorer, Multi-tab SQL Consoles,
+//! streaming Results, Services, History (FTS5), Files, Output, Connection Dialog,
+//! Cmd+O, Quick Documentation, Safety Modals, and Graceful Shutdown (`Cmd+Q`).
+
+use crate::actions::{
+    AiInlinePrompt, AttachFolder, CancelQuery, ColumnsList, CommitChanges, ExecuteQuery, FormatSql,
+    GotoDatabaseObject, ImportDataGrip, NewConnection, NewSqlConsole, OpenCommandPalette, OpenFile,
+    OpenHistory, OpenNotebook, OpenSettings, QuickDoc, QuitApp, ReclaimMemory, RefreshCatalog,
+    RollbackChanges, RunScript, SHORTCUT_BOTTOM_DOCK, SHORTCUT_COMMAND_PALETTE,
+    SHORTCUT_GOTO_OBJECT, SHORTCUT_LEFT_DOCK, SHORTCUT_NEW_CONNECTION, SHORTCUT_NEW_CONSOLE,
+    SHORTCUT_RIGHT_DOCK, SHORTCUT_SETTINGS, SHORTCUT_TOGGLE_THEME, ScrollFromEditor,
+    SelectInDatabaseView, ShowExplainPanel, ShowHistoryPanel, ShowOutputPanel, ShowProblemsPanel,
+    ShowResultsPanel, ShowServicesPanel, ToggleBookmark, ToggleBottomDock, ToggleLeftDock,
+    ToggleMemoryHud, ToggleRightDock, ToggleTheme, ToggleTxMode, TryDemoDb, tooltip_with_shortcut,
+};
+use crate::ai_overlay::open_ai_prompt_dialog;
+use crate::changes_panel::DatabaseChangesPanel;
+use crate::connection_dialog::{
+    ConnectionDialogCallbacks, ConnectionTestResult, SaveDataSourceRequest, open_connection_dialog,
+};
+use crate::data_grid::{DataGridCallbacks, DataGridPanel, GridSource};
+use crate::explorer::{ExplorerCallbacks, ExplorerPanel};
+use crate::goto_object::open_goto_object_dialog;
+use crate::grid_dialogs::open_local_file_dialog;
+use crate::import_wizard::open_import_wizard;
+use crate::notebook_panel::SqlNotebookPanel;
+use crate::palette::open_command_palette;
+use crate::panels::{
+    ExplainPanel, ExplainViewNode, FilesPanel, HistoryPanel, OutputEntry, OutputLevel, OutputPanel,
+    ProblemsPanel, ServiceRow, ServicesCallbacks, ServicesPanel, SharedOutputLog, StatsPanel,
+    StructurePanel, ValueEditorPanel, WelcomePanel,
+};
+use crate::param_dialog::open_param_dialog;
+use crate::quick_doc::open_quick_doc_dialog;
+use crate::results_panel::{ResultTab, ResultsPanel};
+use crate::safety_dialogs::{
+    QuitChoice, open_destructive_confirm_dialog, open_quit_confirm_dialog,
+};
+use crate::settings_dialog::open_settings_dialog;
+use crate::sql_console::{ConsoleCallbacks, SqlConsolePanel};
+use crate::sql_dialogs::{open_completion_dialog, open_intentions_dialog, open_templates_dialog};
+use crate::sync::identifier_at_offset;
+use crate::theme::ThemePreset;
+use crate::theme::{apply_rudmes_theme, tabular_nums};
+use gpui::{
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_component::TitleBar;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::dock::{DockArea, DockEvent, DockLayout, DockPlacement, DockSkin};
+use gpui_component::status_bar::StatusBar;
+use gpui_component::theme::{ActiveTheme as _, ThemeMode};
+use gpui_component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use parking_lot::RwLock;
+use rudmes_core::{
+    ColumnMeta, DataSourceConfig, DataSourceId, ErrorLocation, SecretString, SqlValue,
+};
+use rudmes_grid::{ChunkedColumnStore, DEFAULT_MAX_ROW_CAP, DataQuerySpec, load_local_file};
+use rudmes_sql::{bind_parameters, extract_parameters, split_statements};
+use rudmes_storage::{CatalogStore, DataSourceScope, DataSourceStore, HistoryStore, StateStore};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Result returned from an async catalog introspection refresh.
+#[derive(Debug, Clone)]
+pub struct RefreshResult {
+    pub ds_id: DataSourceId,
+    pub ds_name: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Result chunk (or final summary/error) streamed from executing one SQL statement.
+#[derive(Debug, Clone)]
+pub struct QueryRunOutcome {
+    pub title: String,
+    pub sql: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub affected_rows: Option<u64>,
+    pub exec_ms: f64,
+    pub fetch_ms: f64,
+    pub error: Option<String>,
+    pub error_location: Option<ErrorLocation>,
+    pub is_append: bool,
+    pub is_done: bool,
+}
+
+/// Snapshot rendered in the optional live Memory & Idle Telemetry status HUD.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TelemetrySnapshot {
+    pub rss_mb: Option<f64>,
+    pub active_connections: usize,
+    pub startup_ms: Option<f64>,
+    pub reduce_motion: bool,
+}
+
+pub type TestConnectionHook = Arc<
+    dyn Fn(
+            DataSourceConfig,
+            Option<SecretString>,
+            Option<SecretString>,
+            Arc<RwLock<Option<ConnectionTestResult>>>,
+            &mut Window,
+            &mut App,
+        ) + Send
+        + Sync,
+>;
+pub type RefreshDataSourceHook =
+    Arc<dyn Fn(DataSourceConfig, Box<dyn FnOnce(RefreshResult, &mut App) + 'static>, &mut App)>;
+pub type SeedDemoDbHook =
+    Arc<dyn Fn(Box<dyn FnOnce(Result<DataSourceConfig, String>, &mut App) + 'static>, &mut App)>;
+pub type ExecuteSqlHook = Arc<
+    dyn Fn(
+        DataSourceConfig,
+        String,
+        Vec<SqlValue>,
+        Box<dyn FnMut(QueryRunOutcome, &mut App) + 'static>,
+        &mut App,
+    ),
+>;
+pub type SaveDataSourceHook =
+    Arc<dyn Fn(SaveDataSourceRequest) -> Result<DataSourceConfig, String> + Send + Sync>;
+pub type ParseUrlHook =
+    Arc<dyn Fn(&str) -> Result<(DataSourceConfig, Option<SecretString>), String> + Send + Sync>;
+pub type SessionActionHook =
+    Arc<dyn Fn(DataSourceId, Box<dyn FnOnce(Result<(), String>, &mut App) + 'static>, &mut App)>;
+pub type TxHook = Arc<
+    dyn Fn(DataSourceConfig, Box<dyn FnOnce(Result<(), String>, &mut App) + 'static>, &mut App),
+>;
+pub type FetchStoreHook = Arc<
+    dyn Fn(
+        DataSourceConfig,
+        String,
+        Box<dyn FnOnce(Result<Arc<ChunkedColumnStore>, String>, &mut App) + 'static>,
+        &mut App,
+    ),
+>;
+pub type ExplainSqlHook = Arc<
+    dyn Fn(
+        DataSourceConfig,
+        String,
+        bool,
+        Box<dyn FnOnce(Result<ExplainViewNode, String>, &mut App) + 'static>,
+        &mut App,
+    ),
+>;
+pub type QuitWithTxHook = Arc<dyn Fn(QuitChoice, &mut App)>;
+pub type AiPromptHook = Arc<
+    dyn Fn(
+            DataSourceId,
+            String,
+            String,
+            Box<dyn FnOnce(Result<String, String>, &mut App)>,
+            &mut App,
+        ) + Send
+        + Sync,
+>;
+
+/// Platform/app callbacks injected from `rudmes-app` so `rudmes-ui` stays `unsafe`-free.
+pub struct ShellHooks {
+    pub read_rss_mb: Arc<dyn Fn() -> Option<f64> + Send + Sync>,
+    pub reclaim_memory: Arc<dyn Fn() + Send + Sync>,
+    pub active_connections: Arc<dyn Fn() -> usize + Send + Sync>,
+    pub is_ds_connected: Arc<dyn Fn(DataSourceId) -> bool + Send + Sync>,
+    pub list_services: Arc<dyn Fn() -> Vec<ServiceRow> + Send + Sync>,
+    pub uncommitted_tx_count: Arc<dyn Fn() -> usize + Send + Sync>,
+    pub request_quit: Arc<dyn Fn(&mut App) + Send + Sync>,
+    pub quit_with_tx: Option<QuitWithTxHook>,
+    pub parse_url: ParseUrlHook,
+    pub save_datasource: SaveDataSourceHook,
+    pub delete_datasource: Arc<dyn Fn(DataSourceId) -> Result<(), String> + Send + Sync>,
+    pub test_connection: TestConnectionHook,
+    pub refresh_datasource: Option<RefreshDataSourceHook>,
+    pub seed_demo_db: Option<SeedDemoDbHook>,
+    pub execute_sql: Option<ExecuteSqlHook>,
+    pub fetch_store: Option<FetchStoreHook>,
+    pub explain_sql: Option<ExplainSqlHook>,
+    pub cancel_query: Option<SessionActionHook>,
+    pub begin_tx: Option<TxHook>,
+    pub commit_tx: Option<SessionActionHook>,
+    pub rollback_tx: Option<SessionActionHook>,
+    pub disconnect_ds: Option<SessionActionHook>,
+    pub reset_broken_ds: Arc<dyn Fn(DataSourceId) + Send + Sync>,
+    pub datasource_store: Option<DataSourceStore>,
+    pub catalog_store: Option<CatalogStore>,
+    pub history_store: Option<HistoryStore>,
+    pub ai_prompt: Option<AiPromptHook>,
+}
+
+impl std::fmt::Debug for ShellHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellHooks").finish_non_exhaustive()
+    }
+}
+
+impl Default for ShellHooks {
+    fn default() -> Self {
+        Self {
+            read_rss_mb: Arc::new(|| None),
+            reclaim_memory: Arc::new(|| {}),
+            active_connections: Arc::new(|| 0),
+            is_ds_connected: Arc::new(|_| false),
+            list_services: Arc::new(Vec::new),
+            uncommitted_tx_count: Arc::new(|| 0),
+            request_quit: Arc::new(|cx| cx.quit()),
+            quit_with_tx: None,
+            parse_url: Arc::new(|_| Err("URL parser not configured".into())),
+            save_datasource: Arc::new(|req| Ok(req.config)),
+            delete_datasource: Arc::new(|_| Ok(())),
+            test_connection: Arc::new(|_, _, _, out, _, _| {
+                *out.write() = Some(ConnectionTestResult {
+                    ok: false,
+                    summary: "Driver manager not initialized".into(),
+                    remediation: None,
+                });
+            }),
+            refresh_datasource: None,
+            seed_demo_db: None,
+            execute_sql: None,
+            fetch_store: None,
+            explain_sql: None,
+            cancel_query: None,
+            begin_tx: None,
+            commit_tx: None,
+            rollback_tx: None,
+            disconnect_ds: None,
+            reset_broken_ds: Arc::new(|_| {}),
+            datasource_store: None,
+            catalog_store: None,
+            history_store: None,
+            ai_prompt: None,
+        }
+    }
+}
+
+/// Root workspace view combining TitleBar, DockArea, and StatusBar.
+pub struct WorkspaceShell {
+    focus_handle: FocusHandle,
+    dock_area: Entity<DockArea>,
+    explorer: Entity<ExplorerPanel>,
+    results: Entity<ResultsPanel>,
+    services: Entity<ServicesPanel>,
+    history: Entity<HistoryPanel>,
+    files: Entity<FilesPanel>,
+    value_editor: Entity<ValueEditorPanel>,
+    stats: Entity<StatsPanel>,
+    explain: Entity<ExplainPanel>,
+    problems: Entity<ProblemsPanel>,
+    changes: Entity<DatabaseChangesPanel>,
+    structure: Entity<StructurePanel>,
+    active_console_id: Option<String>,
+    consoles: Vec<(String, Entity<SqlConsolePanel>)>,
+    grids: Vec<(String, Entity<DataGridPanel>)>,
+    active_grid_id: Option<String>,
+    next_console_num: usize,
+    next_grid_num: usize,
+    store: Option<StateStore>,
+    hooks: Rc<ShellHooks>,
+    output_log: SharedOutputLog,
+    telemetry: TelemetrySnapshot,
+    show_memory_hud: bool,
+    status_message: SharedString,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl std::fmt::Debug for WorkspaceShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceShell")
+            .field("telemetry", &self.telemetry)
+            .field("consoles", &self.consoles.len())
+            .field("status_message", &self.status_message)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkspaceShell {
+    /// Creates the dockable workspace shell and restores any crash-safe SQL drafts.
+    pub fn new(
+        store: Option<StateStore>,
+        hooks: ShellHooks,
+        startup_ms: Option<f64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let hooks = Rc::new(hooks);
+        let output_log: SharedOutputLog = Arc::new(RwLock::new(vec![OutputEntry {
+            level: OutputLevel::Info,
+            timestamp: current_hms(),
+            message: format!(
+                "rudmes Phase 2 ready{}",
+                startup_ms
+                    .map(|ms| format!(" ({ms:.1} ms)"))
+                    .unwrap_or_default()
+            ),
+        }]));
+
+        let (dock_area, skin) = DockSkin::dock_area("rudmes-main", Some(2), window, cx);
+        skin.set_toggle_button_visible(true, cx);
+        skin.set_close_button_visible(true, cx);
+
+        let weak_shell = cx.weak_entity();
+        let explorer_callbacks = ExplorerCallbacks {
+            on_refresh_ds: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |cfg, _window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.trigger_refresh(cfg, cx));
+                }
+            })),
+            on_edit_ds: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |scope, cfg, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.open_ds_dialog(Some((scope, cfg)), window, cx);
+                    });
+                }
+            })),
+            on_delete_ds: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |ds_id, _window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.delete_ds(ds_id, cx));
+                }
+            })),
+            on_forget_schema: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |ds_id, schema, _window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(cat) = &this.hooks.catalog_store {
+                            let _ = cat.forget_schema(ds_id, &schema);
+                        }
+                        this.explorer.update(cx, |e, cx| {
+                            e.rebuild_rows();
+                            cx.notify();
+                        });
+                        this.set_notice(format!("Forgot cached schema '{schema}'"), cx);
+                    });
+                }
+            })),
+            on_quick_doc: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |oid, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.show_quick_doc(oid, window, cx));
+                }
+            })),
+            on_jump_to_data: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |oid, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.open_table_grid(oid, window, cx));
+                }
+            })),
+            on_select_object: None,
+            is_connected: Some(hooks.is_ds_connected.clone()),
+        };
+
+        let services_callbacks = ServicesCallbacks {
+            on_commit: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |ds_id, cx| {
+                    let _ = weak.update(cx, |this, cx| this.commit_ds(ds_id, cx));
+                }
+            })),
+            on_rollback: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |ds_id, cx| {
+                    let _ = weak.update(cx, |this, cx| this.rollback_ds(ds_id, cx));
+                }
+            })),
+            on_disconnect: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |ds_id, cx| {
+                    let _ = weak.update(cx, |this, cx| this.disconnect_ds(ds_id, cx));
+                }
+            })),
+            on_reset_broken: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |ds_id, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        (this.hooks.reset_broken_ds)(ds_id);
+                        this.refresh_services(cx);
+                        this.set_notice("Reset broken session — ready to reconnect", cx);
+                    });
+                }
+            })),
+        };
+
+        let explorer = cx.new(|cx| {
+            ExplorerPanel::new(hooks.catalog_store.clone(), explorer_callbacks, window, cx)
+        });
+        let files = cx.new(|cx| {
+            let weak = weak_shell.clone();
+            FilesPanel::new(
+                hooks.history_store.clone(),
+                Some(Rc::new(move |path, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.open_sql_file(&path, window, cx));
+                })),
+                window,
+                cx,
+            )
+        });
+        let welcome = cx.new(WelcomePanel::new);
+        let results = cx.new(|cx| {
+            let weak = weak_shell.clone();
+            ResultsPanel::new(
+                Some(Rc::new(move |src_tab, line, col, msg, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(tid) = src_tab
+                            && let Some((_, con)) = this.consoles.iter().find(|(id, _)| id == &tid)
+                        {
+                            con.update(cx, |c, cx| {
+                                c.jump_to_error(line, col, Some(msg), window, cx)
+                            });
+                        }
+                    });
+                })),
+                cx,
+            )
+        });
+        let services = cx.new(|cx| ServicesPanel::new(services_callbacks, cx));
+        let output = cx.new(|cx| OutputPanel::new(output_log.clone(), cx));
+        let history = cx.new(|cx| {
+            let weak = weak_shell.clone();
+            HistoryPanel::new(
+                hooks.history_store.clone(),
+                Some(Rc::new(move |sql, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.paste_sql_into_console(sql, window, cx);
+                    });
+                })),
+                window,
+                cx,
+            )
+        });
+        let explain = cx.new(ExplainPanel::new);
+        let jump_to_active_console: crate::panels::JumpProblemCb = {
+            let weak = weak_shell.clone();
+            Rc::new(move |line, col, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    let target = this
+                        .active_console_id
+                        .as_deref()
+                        .and_then(|aid| this.consoles.iter().find(|(id, _)| id == aid))
+                        .or_else(|| this.consoles.last());
+                    if let Some((_, con)) = target {
+                        con.update(cx, |c, cx| c.jump_to_error(line, col, None, window, cx));
+                    }
+                });
+            })
+        };
+        let problems = cx.new(|cx| ProblemsPanel::new(Some(jump_to_active_console.clone()), cx));
+        let value_editor = cx.new(|cx| {
+            let weak = weak_shell.clone();
+            ValueEditorPanel::new(
+                Some(Rc::new(move |row, col, val, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(gid) = this.active_grid_id.clone()
+                            && let Some((_, grid)) = this.grids.iter().find(|(id, _)| id == &gid)
+                        {
+                            grid.update(cx, |g, cx| g.apply_value_editor_edit(row, col, val, cx));
+                        }
+                    });
+                })),
+                window,
+                cx,
+            )
+        });
+        let structure = cx.new(|cx| StructurePanel::new(Some(jump_to_active_console), cx));
+        let stats = cx.new(StatsPanel::new);
+        let changes = cx.new(|cx| {
+            let weak = weak_shell.clone();
+            DatabaseChangesPanel::new(
+                Some(Rc::new(move |stmts, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let Some(ds) = this.default_datasource() else {
+                            this.set_notice("Select a Data Source before submitting DDL batch", cx);
+                            return;
+                        };
+                        if let Some(exec) = this.hooks.execute_sql.clone() {
+                            let count = stmts.len();
+                            for sql in stmts {
+                                exec(ds.clone(), sql, Vec::new(), Box::new(|_, _| {}), cx);
+                            }
+                            this.set_notice(
+                                format!("Submitted {count} staged DDL statement(s)"),
+                                cx,
+                            );
+                        }
+                    });
+                })),
+                cx,
+            )
+        });
+
+        dock_area.update(cx, |area, cx| {
+            area.set_bottom_dock_spans_sides(false, cx);
+            area.set_center(DockLayout::tabs().panel(welcome), window, cx);
+            area.set_dock(
+                DockPlacement::Left,
+                DockLayout::tabs()
+                    .panel(explorer.clone())
+                    .panel(files.clone()),
+                window,
+                cx,
+            );
+            area.set_dock_size(DockPlacement::Left, px(270.0), window, cx);
+            area.set_dock(
+                DockPlacement::Bottom,
+                DockLayout::tabs()
+                    .panel(results.clone())
+                    .panel(services.clone())
+                    .panel(output)
+                    .panel(history.clone())
+                    .panel(explain.clone())
+                    .panel(problems.clone())
+                    .panel(changes.clone())
+                    .active_index(0),
+                window,
+                cx,
+            );
+            area.set_dock_size(DockPlacement::Bottom, px(220.0), window, cx);
+            area.set_dock(
+                DockPlacement::Right,
+                DockLayout::tabs()
+                    .panel(value_editor.clone())
+                    .panel(structure.clone())
+                    .panel(stats.clone()),
+                window,
+                cx,
+            );
+            area.set_dock_size(DockPlacement::Right, px(250.0), window, cx);
+            area.toggle_dock(DockPlacement::Right, window, cx);
+        });
+
+        let show_memory_hud = store
+            .as_ref()
+            .and_then(|s| s.get_setting::<bool>("show_memory_hud").ok().flatten())
+            .unwrap_or(true);
+
+        let telemetry = TelemetrySnapshot {
+            rss_mb: (hooks.read_rss_mb)(),
+            active_connections: (hooks.active_connections)(),
+            startup_ms,
+            reduce_motion: cx.reduce_motion(),
+        };
+
+        let mut subscriptions = Vec::new();
+        let store_for_layout = store.clone();
+        subscriptions.push(cx.subscribe(
+            &dock_area,
+            move |this: &mut Self, area, event: &DockEvent, cx| {
+                if matches!(event, DockEvent::LayoutChanged)
+                    && let Some(store) = &store_for_layout
+                {
+                    let dumped = area.read(cx).dump(cx);
+                    if let Ok(json) = serde_json::to_string(&dumped)
+                        && let Err(err) = store.save_layout_json(&json)
+                    {
+                        this.push_log(OutputLevel::Warn, format!("Layout save failed: {err}"));
+                    }
+                }
+            },
+        ));
+        subscriptions.push(window.observe_window_appearance(|window, cx| {
+            let mode = ThemeMode::from(window.appearance());
+            apply_rudmes_theme(mode, Some(window), cx);
+        }));
+
+        let weak_first = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak_first.update(cx, |this, cx| {
+                this.telemetry.rss_mb = (this.hooks.read_rss_mb)();
+                this.telemetry.reduce_motion = cx.reduce_motion();
+                this.reload_datasources(cx);
+                this.restore_drafts(window, cx);
+                cx.notify();
+            });
+        });
+
+        Self {
+            focus_handle: cx.focus_handle(),
+            dock_area,
+            explorer,
+            results,
+            services,
+            history,
+            files,
+            value_editor,
+            stats,
+            explain,
+            problems,
+            changes,
+            structure,
+            active_console_id: None,
+            consoles: Vec::new(),
+            grids: Vec::new(),
+            active_grid_id: None,
+            next_console_num: 1,
+            next_grid_num: 1,
+            store,
+            hooks,
+            output_log,
+            telemetry,
+            show_memory_hud,
+            status_message: SharedString::from("Ready"),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Queues a local DDL/routine change into the bottom-dock `Changes` staging panel (`P5-15`).
+    pub fn stage_ddl_change(
+        &mut self,
+        object_name: impl Into<String>,
+        kind: crate::changes_panel::ChangeKind,
+        sql: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.changes
+            .update(cx, |p, cx| p.stage_change(object_name, kind, sql, cx));
+    }
+
+    pub fn record_startup_ms(&mut self, startup_ms: f64, cx: &mut Context<Self>) {
+        self.telemetry.startup_ms = Some(startup_ms);
+        self.telemetry.rss_mb = (self.hooks.read_rss_mb)();
+        self.push_log(
+            OutputLevel::Info,
+            format!("First frame ready in {startup_ms:.1} ms"),
+        );
+        cx.notify();
+    }
+
+    fn console_callbacks(&self, cx: &mut Context<Self>) -> ConsoleCallbacks {
+        let weak = cx.weak_entity();
+        ConsoleCallbacks {
+            on_run_sql: Some(Rc::new({
+                let w = weak.clone();
+                move |tab_id, sql, ds, is_script, window, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.run_sql_from_console(tab_id, sql, ds, is_script, window, cx);
+                    });
+                }
+            })),
+            on_cancel: Some(Rc::new({
+                let w = weak.clone();
+                move |ds_id, cx| {
+                    let _ = w.update(cx, |this, cx| this.cancel_ds_query(ds_id, cx));
+                }
+            })),
+            on_begin_tx: Some(Rc::new({
+                let w = weak.clone();
+                move |ds, cx| {
+                    let _ = w.update(cx, |this, cx| this.begin_tx_ds(ds, cx));
+                }
+            })),
+            on_commit: Some(Rc::new({
+                let w = weak.clone();
+                move |ds, cx| {
+                    let _ = w.update(cx, |this, cx| this.commit_ds(ds.id, cx));
+                }
+            })),
+            on_rollback: Some(Rc::new({
+                let w = weak.clone();
+                move |ds, cx| {
+                    let _ = w.update(cx, |this, cx| this.rollback_ds(ds.id, cx));
+                }
+            })),
+            on_bookmark: Some(Rc::new({
+                let w = weak.clone();
+                move |title, ds_id, line, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        if let Some(st) = &this.hooks.history_store {
+                            let ds_s = ds_id.map(|id| id.to_string());
+                            let _ = st.add_bookmark(
+                                &format!("{title}:{line}"),
+                                "sql_line",
+                                ds_s.as_deref(),
+                                &title,
+                                Some(line),
+                            );
+                        }
+                        this.set_notice(format!("Bookmarked {title} line {line}"), cx);
+                    });
+                }
+            })),
+            on_cycle_ds: None,
+            on_explain: Some(Rc::new({
+                let w = weak.clone();
+                move |sql, ds_opt, analyze, window, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.run_explain(sql, ds_opt, analyze, window, cx);
+                    });
+                }
+            })),
+            on_analyze: Some(Rc::new({
+                let w = weak.clone();
+                move |tab_id, sql, ds_opt, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.active_console_id = Some(tab_id);
+                        let dialect = ds_opt
+                            .as_ref()
+                            .map_or(rudmes_core::DialectId::GenericSql, |d| d.dialect);
+                        let ro = ds_opt.as_ref().is_some_and(|d| d.read_only);
+                        let ds_id = ds_opt.as_ref().map(|d| d.id);
+                        let diags = rudmes_sql::inspect_sql(
+                            &sql,
+                            dialect,
+                            this.hooks.catalog_store.as_ref(),
+                            ds_id,
+                            ro,
+                        );
+                        let outline = rudmes_sql::extract_outline(&sql, dialect);
+                        this.problems
+                            .update(cx, |p, cx| p.set_diagnostics(diags, cx));
+                        this.structure
+                            .update(cx, |s, cx| s.set_outline(outline, cx));
+                    });
+                }
+            })),
+            on_complete: Some(Rc::new({
+                let w = weak.clone();
+                move |tab_id, sql, cursor, ds_opt, window, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        let dialect = ds_opt
+                            .as_ref()
+                            .map_or(rudmes_core::DialectId::GenericSql, |d| d.dialect);
+                        let ds_id = ds_opt.as_ref().map(|d| d.id);
+                        let items = rudmes_sql::complete_sql(
+                            &sql,
+                            cursor,
+                            dialect,
+                            this.hooks.catalog_store.as_ref(),
+                            ds_id,
+                        );
+                        let w_ins = cx.weak_entity();
+                        open_completion_dialog(
+                            items,
+                            Rc::new(move |txt, window, cx| {
+                                let _ = w_ins.update(cx, |this, cx| {
+                                    if let Some((_, con)) =
+                                        this.consoles.iter().find(|(id, _)| id == &tab_id)
+                                    {
+                                        con.update(cx, |c, cx| c.append_snippet(txt, window, cx));
+                                    }
+                                });
+                            }),
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            })),
+            on_intentions: Some(Rc::new({
+                let w = weak.clone();
+                move |tab_id, sql, _cursor, ds_opt, window, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        let mut options = Vec::new();
+                        if let Some(prev) = rudmes_sql::preview_dml_as_select(&sql) {
+                            options.push(("Preview DML as SELECT".to_string(), prev));
+                        }
+                        if let (Some(cat), Some(ds)) = (&this.hooks.catalog_store, &ds_opt)
+                            && let Some(expanded) = rudmes_sql::expand_column_list(&sql, cat, ds.id)
+                        {
+                            options.push(("Expand SELECT * column list".to_string(), expanded));
+                        }
+                        if let Some(gb) = rudmes_sql::replace_distinct_with_group_by(&sql) {
+                            options.push(("Replace DISTINCT with GROUP BY".to_string(), gb));
+                        }
+                        if let Some(in_expr) = rudmes_sql::convert_equality_to_in(&sql) {
+                            options
+                                .push(("Convert OR equalities to IN (...)".to_string(), in_expr));
+                        }
+                        if let Some(eq_expr) = rudmes_sql::convert_in_to_equality(&sql) {
+                            options
+                                .push(("Convert IN (...) to OR equalities".to_string(), eq_expr));
+                        }
+                        if let Some(cmp) = rudmes_sql::convert_between_to_comparison(&sql) {
+                            options.push(("Convert BETWEEN to >= AND <=".to_string(), cmp));
+                        }
+                        options.push((
+                            "Extract statement into CTE (WITH)".to_string(),
+                            rudmes_sql::extract_cte(&sql, "cte_result"),
+                        ));
+                        let w_ap = cx.weak_entity();
+                        open_intentions_dialog(
+                            options,
+                            Rc::new(move |new_sql, window, cx| {
+                                let _ = w_ap.update(cx, |this, cx| {
+                                    if let Some((_, con)) =
+                                        this.consoles.iter().find(|(id, _)| id == &tab_id)
+                                    {
+                                        con.update(cx, |c, cx| c.set_sql_text(new_sql, window, cx));
+                                    }
+                                });
+                            }),
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            })),
+            on_templates: Some(Rc::new({
+                let w = weak.clone();
+                move |tab_id, _sql, _cursor, _ds_opt, window, cx| {
+                    let w_ins = w.clone();
+                    open_templates_dialog(
+                        rudmes_sql::builtin_templates(),
+                        Rc::new(move |body, window, cx| {
+                            let _ = w_ins.update(cx, |this, cx| {
+                                if let Some((_, con)) =
+                                    this.consoles.iter().find(|(id, _)| id == &tab_id)
+                                {
+                                    con.update(cx, |c, cx| c.set_sql_text(body, window, cx));
+                                }
+                            });
+                        }),
+                        window,
+                        cx,
+                    );
+                }
+            })),
+            on_ghost_request: Some(Rc::new({
+                let w = weak;
+                move |tab_id, sql, _cursor, ds_opt, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        let Some(hook) = this.hooks.ai_prompt.clone() else {
+                            return;
+                        };
+                        if sql.trim().len() < 4 {
+                            return;
+                        }
+                        let ds_id = ds_opt.as_ref().map(|d| d.id).unwrap_or_default();
+                        let w_done = cx.weak_entity();
+                        hook(
+                            ds_id,
+                            "Generate".to_string(),
+                            format!("Complete the next SQL clause:\n{sql}"),
+                            Box::new(move |res, cx| {
+                                if let Ok(suggestion) = res {
+                                    let _ = w_done.update(cx, |this, cx| {
+                                        if let Some((_, con)) =
+                                            this.consoles.iter().find(|(id, _)| id == &tab_id)
+                                        {
+                                            con.update(cx, |c, cx| {
+                                                c.set_ghost_suggestion(suggestion, "AI", cx);
+                                            });
+                                        }
+                                    });
+                                }
+                            }),
+                            cx,
+                        );
+                    });
+                }
+            })),
+        }
+    }
+
+    fn build_console_callbacks(&self, cx: &mut Context<Self>) -> ConsoleCallbacks {
+        let mut cbs = self.console_callbacks(cx);
+        let ds_store = self.hooks.datasource_store.clone();
+        cbs.on_cycle_ds = Some(Rc::new(move |cur_id| {
+            let list = ds_store
+                .as_ref()
+                .and_then(|s| s.load_all().ok())
+                .unwrap_or_default();
+            if list.is_empty() {
+                return None;
+            }
+            let idx = cur_id
+                .and_then(|id| list.iter().position(|(_, c)| c.id == id))
+                .map_or(0, |i| (i + 1) % list.len());
+            list.get(idx).map(|(_, c)| c.clone())
+        }));
+        cbs
+    }
+
+    fn default_datasource(&self) -> Option<DataSourceConfig> {
+        self.hooks
+            .datasource_store
+            .as_ref()
+            .and_then(|s| s.load_all().ok())
+            .and_then(|v| v.into_iter().next().map(|(_, c)| c))
+    }
+
+    fn restore_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let drafts = store.load_drafts().unwrap_or_default();
+        if drafts.is_empty() {
+            return;
+        }
+        let all_ds = self
+            .hooks
+            .datasource_store
+            .as_ref()
+            .and_then(|s| s.load_all().ok())
+            .unwrap_or_default();
+        let count = drafts.len();
+        for draft in drafts.into_iter().take(5) {
+            let bound = draft
+                .data_source_id
+                .as_deref()
+                .and_then(|id| all_ds.iter().find(|(_, c)| c.id.to_string() == id))
+                .map(|(_, c)| c.clone());
+            self.open_console_tab(
+                Some(draft.tab_id),
+                draft.title,
+                draft.content,
+                bound,
+                None,
+                window,
+                cx,
+            );
+        }
+        self.push_log(
+            OutputLevel::Info,
+            format!("Restored {count} draft SQL console(s) from WAL"),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_console_tab(
+        &mut self,
+        tab_id: Option<String>,
+        title: String,
+        initial_sql: String,
+        ds: Option<DataSourceConfig>,
+        file_path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SqlConsolePanel> {
+        let id = tab_id.unwrap_or_else(|| {
+            let n = self.next_console_num;
+            self.next_console_num += 1;
+            format!("console-{n}")
+        });
+        let cbs = self.build_console_callbacks(cx);
+        let store = self.store.clone();
+        let id_clone = id.clone();
+        let panel = cx.new(|cx| {
+            SqlConsolePanel::new(
+                id_clone,
+                title,
+                initial_sql,
+                ds,
+                file_path,
+                store,
+                cbs,
+                window,
+                cx,
+            )
+        });
+        self.consoles.push((id, panel.clone()));
+        self.dock_area.update(cx, |area, cx| {
+            area.add_panel(panel.clone(), DockPlacement::Center, None, window, cx);
+        });
+        panel
+    }
+
+    fn open_sql_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match std::fs::read_to_string(path) {
+            Ok(content) => {
+                let title = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("script.sql")
+                    .to_string();
+                let ds = self.default_datasource();
+                let _ = self.open_console_tab(
+                    None,
+                    title.clone(),
+                    content,
+                    ds,
+                    Some(path.to_string()),
+                    window,
+                    cx,
+                );
+                if let Some(st) = &self.store {
+                    let _ = st.record_recent_file(path, "sql");
+                }
+                self.set_notice(format!("Opened {title}"), cx);
+            }
+            Err(err) => {
+                self.push_log(OutputLevel::Error, format!("Failed to open {path}: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn paste_sql_into_console(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, con)) = self.consoles.last() {
+            con.update(cx, |c, cx| c.set_sql_text(sql, window, cx));
+            self.set_notice("Pasted query from history into active console", cx);
+        } else {
+            let ds = self.default_datasource();
+            let _ = self.open_console_tab(None, "console.sql".into(), sql, ds, None, window, cx);
+        }
+    }
+
+    fn run_explain(
+        &mut self,
+        sql: String,
+        ds_opt: Option<DataSourceConfig>,
+        analyze: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ds) = ds_opt else {
+            self.set_notice("Select a Data Source to run EXPLAIN", cx);
+            return;
+        };
+        let Some(hook) = self.hooks.explain_sql.clone() else {
+            self.set_notice("Explain provider hook unavailable", cx);
+            return;
+        };
+        self.open_bottom_drawer("Explain", window, cx);
+        let weak = cx.weak_entity();
+        hook(
+            ds,
+            sql,
+            analyze,
+            Box::new(move |res, cx| {
+                let _ = weak.update(cx, |this, cx| match res {
+                    Ok(plan) => {
+                        this.explain.update(cx, |e, cx| e.set_plan(plan, cx));
+                        this.set_notice("Execution plan loaded", cx);
+                    }
+                    Err(err) => {
+                        this.push_log(OutputLevel::Error, format!("EXPLAIN failed: {err}"));
+                        this.status_message = SharedString::from(err);
+                        cx.notify();
+                    }
+                });
+            }),
+            cx,
+        );
+    }
+
+    fn run_sql_from_console(
+        &mut self,
+        tab_id: String,
+        raw_sql: String,
+        ds_opt: Option<DataSourceConfig>,
+        entire_script: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ds) = ds_opt else {
+            self.set_notice("Select or create a Data Source before executing SQL", cx);
+            return;
+        };
+        if self.hooks.execute_sql.is_none() {
+            self.set_notice("Query executor hook unavailable", cx);
+            return;
+        }
+
+        let (use_params, prev_vals) = self
+            .consoles
+            .iter()
+            .find(|(id, _)| id == &tab_id)
+            .map(|(_, c)| {
+                (
+                    c.read(cx).use_parameters(),
+                    c.read(cx).param_cache().clone(),
+                )
+            })
+            .unwrap_or((true, HashMap::new()));
+
+        let extracted = if use_params {
+            extract_parameters(&raw_sql)
+        } else {
+            Vec::new()
+        };
+
+        if !extracted.is_empty() {
+            let weak = cx.weak_entity();
+            let tab_id_c = tab_id.clone();
+            let raw_c = raw_sql.clone();
+            let ds_c = ds.clone();
+            open_param_dialog(
+                extracted,
+                &prev_vals,
+                Rc::new(move |vals, _window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some((_, con)) = this.consoles.iter().find(|(id, _)| id == &tab_id_c)
+                        {
+                            con.update(cx, |c, _| c.update_param_cache(vals.clone()));
+                        }
+                        this.dispatch_statements(
+                            tab_id_c.clone(),
+                            raw_c.clone(),
+                            ds_c.clone(),
+                            entire_script,
+                            vals,
+                            cx,
+                        );
+                    });
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+
+        let upper = raw_sql.trim_start().to_ascii_uppercase();
+        let dangerous_code = rudmes_sql::is_dangerous_mutation(&raw_sql, ds.dialect);
+        if (dangerous_code.is_some()
+            || upper.starts_with("DROP ")
+            || upper.starts_with("TRUNCATE "))
+            && !ds.read_only
+        {
+            let label = if let Some(code) = dangerous_code {
+                format!("Unsafe Mutation ({code})")
+            } else if upper.starts_with("DROP ") {
+                "Execute DROP".to_string()
+            } else {
+                "Execute TRUNCATE".to_string()
+            };
+            let desc = if dangerous_code.is_some() {
+                let preview = rudmes_sql::preview_dml_as_select(&raw_sql)
+                    .map(|p| format!(" — consider previewing first: {p}"))
+                    .unwrap_or_default();
+                format!("{}{preview}", raw_sql.lines().next().unwrap_or(&raw_sql))
+            } else {
+                raw_sql.lines().next().unwrap_or(&raw_sql).to_string()
+            };
+            let weak = cx.weak_entity();
+            let tid_d = tab_id.clone();
+            let sql_d = raw_sql.clone();
+            let ds_d = ds.clone();
+            open_destructive_confirm_dialog(
+                label,
+                desc,
+                ds.env_tag.is_production(),
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.dispatch_statements(
+                            tid_d.clone(),
+                            sql_d.clone(),
+                            ds_d.clone(),
+                            entire_script,
+                            HashMap::new(),
+                            cx,
+                        );
+                    });
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+
+        self.dispatch_statements(tab_id, raw_sql, ds, entire_script, HashMap::new(), cx);
+    }
+
+    fn dispatch_statements(
+        &mut self,
+        tab_id: String,
+        raw_sql: String,
+        ds: DataSourceConfig,
+        entire_script: bool,
+        param_vals: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(exec_hook) = self.hooks.execute_sql.clone() else {
+            return;
+        };
+
+        let stmts: Vec<String> = if entire_script {
+            split_statements(&raw_sql, ds.dialect)
+                .into_iter()
+                .map(|s| s.sql)
+                .collect()
+        } else {
+            vec![raw_sql]
+        };
+        if stmts.is_empty() {
+            return;
+        }
+
+        if let Some((_, con)) = self.consoles.iter().find(|(id, _)| id == &tab_id) {
+            con.update(cx, |c, cx| c.set_running(true, cx));
+        }
+
+        let total = stmts.len();
+        for (idx, stmt_sql) in stmts.into_iter().enumerate() {
+            let (bound_sql, bound_vals) = if param_vals.is_empty() {
+                (stmt_sql, Vec::new())
+            } else {
+                bind_parameters(&stmt_sql, ds.dialect, &param_vals)
+            };
+            let is_last = idx + 1 == total;
+            let weak = cx.weak_entity();
+            let tid = tab_id.clone();
+            let ds_c = ds.clone();
+            let stream_tab_id = Rc::new(std::cell::Cell::new(None::<u64>));
+            let streamed_rows = Rc::new(std::cell::Cell::new(0usize));
+
+            exec_hook(
+                ds_c.clone(),
+                bound_sql.clone(),
+                bound_vals,
+                Box::new(move |outcome, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let chunk_len = outcome.rows.len();
+                        if outcome.is_append
+                            && let Some(existing_tab) = stream_tab_id.get()
+                        {
+                            if chunk_len > 0 || outcome.is_done {
+                                streamed_rows.set(streamed_rows.get().saturating_add(chunk_len));
+                                this.results.update(cx, |r, cx| {
+                                    r.append_batch_to_tab(
+                                        existing_tab,
+                                        outcome.rows,
+                                        outcome.exec_ms,
+                                        outcome.fetch_ms,
+                                        outcome.affected_rows,
+                                        cx,
+                                    );
+                                });
+                            }
+                        } else {
+                            streamed_rows.set(chunk_len);
+                            let tab = ResultTab {
+                                id: 0,
+                                title: outcome.title.clone(),
+                                pinned: false,
+                                sql_preview: outcome.sql.clone(),
+                                columns: outcome.columns,
+                                rows: outcome.rows,
+                                affected_rows: outcome.affected_rows,
+                                exec_ms: outcome.exec_ms,
+                                fetch_ms: outcome.fetch_ms,
+                                error: outcome.error.clone(),
+                                error_location: outcome.error_location,
+                                source_tab_id: Some(tid.clone()),
+                            };
+                            let assigned = this.results.update(cx, |r, cx| r.push_result(tab, cx));
+                            stream_tab_id.set(Some(assigned));
+                        }
+
+                        if !outcome.is_done {
+                            return;
+                        }
+
+                        let status = if outcome.error.is_none() {
+                            "ok"
+                        } else {
+                            "error"
+                        };
+                        if let Some(hist) = &this.hooks.history_store {
+                            let _ = hist.record_execution(&rudmes_storage::ExecutionLogRecord {
+                                ds_id: ds_c.id,
+                                ds_name: &ds_c.name,
+                                raw_sql: &outcome.sql,
+                                scrub_literals: ds_c.disable_literal_history,
+                                status,
+                                duration_ms: outcome.exec_ms,
+                                row_count: outcome
+                                    .affected_rows
+                                    .map(|n| n as i64)
+                                    .or(Some(streamed_rows.get() as i64)),
+                                error_message: outcome.error.as_deref(),
+                            });
+                        }
+                        this.history.update(cx, |h, cx| h.reload(cx));
+
+                        if is_last
+                            && let Some((_, con)) = this.consoles.iter().find(|(id, _)| id == &tid)
+                        {
+                            con.update(cx, |c, cx| c.set_running(false, cx));
+                        }
+                        if let Some(err) = outcome.error {
+                            this.push_log(OutputLevel::Error, err.clone());
+                            this.status_message = SharedString::from(err);
+                        } else {
+                            this.set_notice(
+                                format!(
+                                    "Executed in {:.1} ms ({} rows)",
+                                    outcome.exec_ms,
+                                    streamed_rows.get()
+                                ),
+                                cx,
+                            );
+                        }
+                        this.refresh_services(cx);
+                        this.refresh_telemetry(cx);
+                    });
+                }),
+                cx,
+            );
+        }
+    }
+
+    fn cancel_ds_query(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
+        if let Some(hook) = self.hooks.cancel_query.clone() {
+            let weak = cx.weak_entity();
+            hook(
+                ds_id,
+                Box::new(move |res, cx| {
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok(()) => this.set_notice("Sent server-side query cancel", cx),
+                        Err(err) => {
+                            this.push_log(OutputLevel::Warn, format!("Cancel failed: {err}"))
+                        }
+                    });
+                }),
+                cx,
+            );
+        }
+    }
+
+    fn begin_tx_ds(&mut self, ds: DataSourceConfig, cx: &mut Context<Self>) {
+        if let Some(hook) = self.hooks.begin_tx.clone() {
+            let weak = cx.weak_entity();
+            let ds_id = ds.id;
+            hook(
+                ds,
+                Box::new(move |res, cx| {
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok(()) => {
+                            for (_, c) in &this.consoles {
+                                if c.read(cx).data_source().is_some_and(|d| d.id == ds_id) {
+                                    c.update(cx, |p, cx| p.set_in_transaction(true, cx));
+                                }
+                            }
+                            this.refresh_services(cx);
+                            this.set_notice("Manual transaction started", cx);
+                        }
+                        Err(err) => {
+                            this.push_log(OutputLevel::Error, format!("BEGIN failed: {err}"))
+                        }
+                    });
+                }),
+                cx,
+            );
+        }
+    }
+
+    fn commit_ds(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
+        if let Some(hook) = self.hooks.commit_tx.clone() {
+            let weak = cx.weak_entity();
+            hook(
+                ds_id,
+                Box::new(move |res, cx| {
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok(()) => {
+                            for (_, c) in &this.consoles {
+                                if c.read(cx).data_source().is_some_and(|d| d.id == ds_id) {
+                                    c.update(cx, |p, cx| p.set_in_transaction(false, cx));
+                                }
+                            }
+                            this.refresh_services(cx);
+                            this.set_notice("Transaction committed", cx);
+                        }
+                        Err(err) => {
+                            this.push_log(OutputLevel::Error, format!("COMMIT failed: {err}"))
+                        }
+                    });
+                }),
+                cx,
+            );
+        }
+    }
+
+    fn rollback_ds(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
+        if let Some(hook) = self.hooks.rollback_tx.clone() {
+            let weak = cx.weak_entity();
+            hook(
+                ds_id,
+                Box::new(move |res, cx| {
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok(()) => {
+                            for (_, c) in &this.consoles {
+                                if c.read(cx).data_source().is_some_and(|d| d.id == ds_id) {
+                                    c.update(cx, |p, cx| p.set_in_transaction(false, cx));
+                                }
+                            }
+                            this.refresh_services(cx);
+                            this.set_notice("Transaction rolled back", cx);
+                        }
+                        Err(err) => {
+                            this.push_log(OutputLevel::Error, format!("ROLLBACK failed: {err}"))
+                        }
+                    });
+                }),
+                cx,
+            );
+        }
+    }
+
+    fn disconnect_ds(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
+        if let Some(hook) = self.hooks.disconnect_ds.clone() {
+            let weak = cx.weak_entity();
+            hook(
+                ds_id,
+                Box::new(move |_res, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.refresh_services(cx);
+                        this.refresh_telemetry(cx);
+                        this.set_notice("Session disconnected", cx);
+                    });
+                }),
+                cx,
+            );
+        }
+    }
+
+    fn refresh_services(&mut self, cx: &mut Context<Self>) {
+        let rows = (self.hooks.list_services)();
+        self.services.update(cx, |s, cx| s.set_rows(rows, cx));
+    }
+
+    fn reload_datasources(&mut self, cx: &mut Context<Self>) {
+        let sources = self
+            .hooks
+            .datasource_store
+            .as_ref()
+            .and_then(|s| s.load_all().ok())
+            .unwrap_or_default();
+        self.explorer
+            .update(cx, |exp, cx| exp.set_data_sources(sources, cx));
+        self.refresh_services(cx);
+        self.telemetry.active_connections = (self.hooks.active_connections)();
+    }
+
+    fn open_ds_dialog(
+        &mut self,
+        existing: Option<(DataSourceScope, DataSourceConfig)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        let cb = ConnectionDialogCallbacks {
+            parse_url: self.hooks.parse_url.clone(),
+            on_test: self.hooks.test_connection.clone(),
+            on_save: Rc::new(move |req, _window, cx| {
+                let _ = weak.update(cx, |this, cx| match (this.hooks.save_datasource)(req) {
+                    Ok(saved) => {
+                        this.reload_datasources(cx);
+                        this.set_notice(
+                            format!("Saved data source '{}' (Keychain secured)", saved.name),
+                            cx,
+                        );
+                        this.trigger_refresh(saved, cx);
+                    }
+                    Err(err) => {
+                        this.push_log(OutputLevel::Error, format!("Save failed: {err}"));
+                        this.status_message = SharedString::from(format!("Error: {err}"));
+                        cx.notify();
+                    }
+                });
+            }),
+        };
+        open_connection_dialog(existing, cb, window, cx);
+    }
+
+    fn trigger_refresh(&mut self, config: DataSourceConfig, cx: &mut Context<Self>) {
+        let Some(hook) = self.hooks.refresh_datasource.clone() else {
+            self.set_notice("Introspection driver hook not configured", cx);
+            return;
+        };
+        self.set_notice(format!("Introspecting '{}'…", config.name), cx);
+        let weak = cx.weak_entity();
+        hook(
+            config,
+            Box::new(move |res, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if res.ok {
+                        this.explorer
+                            .update(cx, |e, cx| e.expand_and_reload(res.ds_id, cx));
+                        this.push_log(OutputLevel::Info, res.message.clone());
+                    } else {
+                        this.push_log(OutputLevel::Error, res.message.clone());
+                    }
+                    this.refresh_services(cx);
+                    this.refresh_telemetry(cx);
+                    this.status_message = SharedString::from(res.message);
+                    cx.notify();
+                });
+            }),
+            cx,
+        );
+    }
+
+    fn delete_ds(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
+        match (self.hooks.delete_datasource)(ds_id) {
+            Ok(()) => {
+                self.reload_datasources(cx);
+                self.set_notice("Removed data source and cleared Keychain/catalog cache", cx);
+            }
+            Err(err) => {
+                self.push_log(OutputLevel::Error, format!("Delete failed: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn show_quick_doc(&mut self, object_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cat) = &self.hooks.catalog_store else {
+            self.set_notice("Catalog store unavailable", cx);
+            return;
+        };
+        match cat.get_table_detail(object_id) {
+            Ok(Some(detail)) => open_quick_doc_dialog(detail, window, cx),
+            Ok(None) => self.set_notice("Object not found in local catalog cache", cx),
+            Err(err) => {
+                self.push_log(OutputLevel::Error, format!("Quick Doc error: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn grid_callbacks(&self, grid_id: String, cx: &mut Context<Self>) -> DataGridCallbacks {
+        let weak = cx.weak_entity();
+        let gid_reload = grid_id.clone();
+        let gid_inspect = grid_id;
+        DataGridCallbacks {
+            on_reload: Some(Rc::new({
+                let w = weak.clone();
+                move |ds, sql, count_only, _win, cx| {
+                    let gid = gid_reload.clone();
+                    let _ = w.update(cx, |this, cx| {
+                        this.reload_grid_from_server(gid, ds, sql, count_only, cx);
+                    });
+                }
+            })),
+            on_submit_dml: Some(Rc::new({
+                let w = weak.clone();
+                move |ds, stmts, _win, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        if let Some(exec) = this.hooks.execute_sql.clone() {
+                            for stmt in stmts {
+                                exec(ds.clone(), stmt, Vec::new(), Box::new(|_, _| {}), cx);
+                            }
+                            this.set_notice("Submitted staged DML statements", cx);
+                        }
+                    });
+                }
+            })),
+            on_open_console: Some(Rc::new({
+                let w = weak.clone();
+                move |ds, sql, window, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        let _ = this.open_console_tab(
+                            None,
+                            "dml_preview.sql".into(),
+                            sql,
+                            ds,
+                            None,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            })),
+            on_open_fk: Some(Rc::new({
+                let w = weak.clone();
+                move |ds, table_name, sql, window, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.open_query_grid(table_name, ds, sql, window, cx);
+                    });
+                }
+            })),
+            on_inspect_cell: Some(Rc::new({
+                let w = weak.clone();
+                move |cell, col_stats, window, cx| {
+                    let gid = gid_inspect.clone();
+                    let _ = w.update(cx, |this, cx| {
+                        this.active_grid_id = Some(gid);
+                        let cname = cell.column_name.clone();
+                        this.value_editor
+                            .update(cx, |ve, cx| ve.set_cell(cell.clone(), window, cx));
+                        this.stats
+                            .update(cx, |s, cx| s.set_stats(cname, col_stats, cx));
+                        this.set_notice(
+                            format!("Selected {} (R{})", cell.column_name, cell.row + 1),
+                            cx,
+                        );
+                    });
+                }
+            })),
+            on_reclaim_memory: Some(self.hooks.reclaim_memory.clone()),
+        }
+    }
+
+    fn open_grid_tab(
+        &mut self,
+        title: String,
+        source: GridSource,
+        store: Arc<ChunkedColumnStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let gid = format!("grid-{}", self.next_grid_num);
+        self.next_grid_num += 1;
+        let cbs = self.grid_callbacks(gid.clone(), cx);
+        let cat = self.hooks.catalog_store.clone();
+        let gid_c = gid.clone();
+        let panel =
+            cx.new(|cx| DataGridPanel::new(gid_c, title, source, store, cat, cbs, window, cx));
+        self.grids.push((gid.clone(), panel.clone()));
+        self.active_grid_id = Some(gid);
+        self.dock_area.update(cx, |area, cx| {
+            area.add_panel(panel, DockPlacement::Center, None, window, cx);
+        });
+    }
+
+    fn open_table_grid(&mut self, object_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(cat), Some(ds_store), Some(fetch)) = (
+            self.hooks.catalog_store.clone(),
+            self.hooks.datasource_store.clone(),
+            self.hooks.fetch_store.clone(),
+        ) else {
+            self.set_notice("Data grid requires catalog and driver hooks", cx);
+            return;
+        };
+        let Ok(Some(detail)) = cat.get_table_detail(object_id) else {
+            self.set_notice("Table metadata not found in catalog cache", cx);
+            return;
+        };
+        let Ok(all_ds) = ds_store.load_all() else {
+            return;
+        };
+        let Some((_, ds)) = all_ds
+            .into_iter()
+            .find(|(_, c)| c.id == detail.object.data_source_id)
+        else {
+            self.set_notice("Parent data source not found", cx);
+            return;
+        };
+        let spec = DataQuerySpec::for_table(
+            ds.dialect,
+            Some(detail.object.schema_name.clone()),
+            detail.object.name.clone(),
+        );
+        let sql = spec.build_select_sql();
+        let pk_metas: Vec<ColumnMeta> = detail
+            .columns
+            .iter()
+            .map(|c| {
+                let mut m =
+                    ColumnMeta::new(&c.name, &c.data_type, c.nullable, c.primary_key, c.ordinal);
+                m.is_generated = c.is_generated;
+                m
+            })
+            .collect();
+        let empty = Arc::new(ChunkedColumnStore::new(pk_metas.clone()));
+        let title = detail.object.name.clone();
+        self.open_grid_tab(
+            title,
+            GridSource::Table {
+                ds: ds.clone(),
+                object_id: Some(object_id),
+                spec,
+            },
+            empty,
+            window,
+            cx,
+        );
+        let gid = self.active_grid_id.clone().unwrap_or_default();
+        let weak = cx.weak_entity();
+        self.set_notice(format!("Loading {}…", detail.object.name), cx);
+        fetch(
+            ds,
+            sql,
+            Box::new(move |res, cx| {
+                let _ = weak.update(cx, |this, cx| match res {
+                    Ok(mut store_arc) => {
+                        if !pk_metas.is_empty()
+                            && let Some(st) = Arc::get_mut(&mut store_arc)
+                        {
+                            let merged: Vec<ColumnMeta> = st
+                                .columns()
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| {
+                                    let mut m = c.clone();
+                                    if let Some(cm) = pk_metas
+                                        .iter()
+                                        .find(|p| p.name == c.name)
+                                        .or_else(|| pk_metas.get(i))
+                                    {
+                                        m.primary_key = cm.primary_key;
+                                        m.is_generated = cm.is_generated;
+                                    }
+                                    m
+                                })
+                                .collect();
+                            st.set_columns(merged);
+                        }
+                        if let Some((_, g)) = this.grids.iter().find(|(id, _)| id == &gid) {
+                            let rc = store_arc.row_count();
+                            g.update(cx, |panel, cx| panel.replace_store(store_arc, cx));
+                            this.set_notice(format!("Loaded {rc} rows into Data Grid"), cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.push_log(OutputLevel::Error, format!("Table load failed: {err}"));
+                        this.status_message = SharedString::from(err);
+                        cx.notify();
+                    }
+                });
+            }),
+            cx,
+        );
+    }
+
+    fn open_query_grid(
+        &mut self,
+        title: String,
+        ds: DataSourceConfig,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fetch) = self.hooks.fetch_store.clone() else {
+            return;
+        };
+        let empty = Arc::new(ChunkedColumnStore::new(Vec::new()));
+        self.open_grid_tab(
+            title,
+            GridSource::Query {
+                ds: ds.clone(),
+                sql: sql.clone(),
+            },
+            empty,
+            window,
+            cx,
+        );
+        let gid = self.active_grid_id.clone().unwrap_or_default();
+        let weak = cx.weak_entity();
+        fetch(
+            ds,
+            sql,
+            Box::new(move |res, cx| {
+                let _ = weak.update(cx, |this, cx| match res {
+                    Ok(store_arc) => {
+                        if let Some((_, g)) = this.grids.iter().find(|(id, _)| id == &gid) {
+                            g.update(cx, |panel, cx| panel.replace_store(store_arc, cx));
+                        }
+                    }
+                    Err(err) => {
+                        this.push_log(OutputLevel::Error, format!("FK query failed: {err}"));
+                    }
+                });
+            }),
+            cx,
+        );
+    }
+
+    fn reload_grid_from_server(
+        &mut self,
+        gid: String,
+        ds: DataSourceConfig,
+        sql: String,
+        count_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fetch) = self.hooks.fetch_store.clone() else {
+            return;
+        };
+        let weak = cx.weak_entity();
+        fetch(
+            ds,
+            sql,
+            Box::new(move |res, cx| {
+                let _ = weak.update(cx, |this, cx| match res {
+                    Ok(store_arc) => {
+                        if let Some((_, g)) = this.grids.iter().find(|(id, _)| id == &gid) {
+                            if count_only {
+                                if let Ok(total) = store_arc.cell_display(0, 0).parse::<u64>() {
+                                    g.update(cx, |p, cx| p.set_total_rows(total, cx));
+                                }
+                            } else {
+                                g.update(cx, |p, cx| p.replace_store(store_arc, cx));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        this.push_log(OutputLevel::Error, format!("Reload failed: {err}"));
+                    }
+                });
+            }),
+            cx,
+        );
+    }
+
+    /// Opens a file passed via CLI (`rudmes mydb.sqlite | data.csv | query.sql`, `P7-07`).
+    pub fn open_cli_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".sql") || lower.ends_with(".ddl") {
+            self.open_sql_file(path, window, cx);
+        } else {
+            self.open_local_data_file(path, window, cx);
+        }
+    }
+
+    fn open_local_data_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let p = std::path::Path::new(path);
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db") {
+            let mut cfg = DataSourceConfig::new(
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("SQLite File"),
+                rudmes_core::DialectId::Sqlite,
+            );
+            cfg.file_path = Some(path.to_string());
+            self.open_ds_dialog(Some((DataSourceScope::Global, cfg)), window, cx);
+            return;
+        }
+        match load_local_file(p, DEFAULT_MAX_ROW_CAP) {
+            Ok(store) => {
+                let title = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("data")
+                    .to_string();
+                let rows = store.row_count();
+                self.open_grid_tab(
+                    title.clone(),
+                    GridSource::LocalFile {
+                        path: path.to_string(),
+                    },
+                    Arc::new(store),
+                    window,
+                    cx,
+                );
+                self.set_notice(
+                    format!("Opened {title} ({rows} rows) directly in Data Grid"),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.push_log(OutputLevel::Error, format!("Open file failed: {err}"));
+                self.status_message = SharedString::from(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn push_log(&mut self, level: OutputLevel, message: impl Into<String>) {
+        let mut log = self.output_log.write();
+        if log.len() >= 200 {
+            log.remove(0);
+        }
+        log.push(OutputEntry {
+            level,
+            timestamp: current_hms(),
+            message: message.into(),
+        });
+    }
+
+    fn set_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        let msg = msg.into();
+        self.push_log(OutputLevel::Info, msg.clone());
+        self.status_message = SharedString::from(msg);
+        cx.notify();
+    }
+
+    fn toggle_dock(
+        &mut self,
+        placement: DockPlacement,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock_area.update(cx, |area, cx| {
+            area.toggle_dock(placement, window, cx);
+        });
+        let is_open = self.dock_area.read(cx).is_dock_open(placement);
+        self.set_notice(
+            format!("{label} {}", if is_open { "shown" } else { "hidden" }),
+            cx,
+        );
+    }
+
+    fn open_bottom_drawer(
+        &mut self,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom) {
+            self.dock_area.update(cx, |area, cx| {
+                area.toggle_dock(DockPlacement::Bottom, window, cx);
+            });
+        }
+        self.set_notice(format!("Focused {label} panel"), cx);
+    }
+
+    fn refresh_telemetry(&mut self, cx: &mut Context<Self>) {
+        self.telemetry.rss_mb = (self.hooks.read_rss_mb)();
+        self.telemetry.active_connections = (self.hooks.active_connections)();
+        self.telemetry.reduce_motion = cx.reduce_motion();
+        cx.notify();
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode.is_dark();
+        let theme_icon = if is_dark {
+            "icons/sun.svg"
+        } else {
+            "icons/moon.svg"
+        };
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+
+        TitleBar::new().child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .pr_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child("rudmes"),
+                        )
+                        .child(div().text_xs().text_color(muted).child("Phase 2")),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("tb-new-conn")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::empty().path("icons/plus.svg"))
+                                .tooltip(tooltip_with_shortcut(
+                                    "New Connection",
+                                    SHORTCUT_NEW_CONNECTION,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(NewConnection), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("tb-import-data")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::empty().path("icons/inbox.svg"))
+                                .tooltip("Import CSV / JSON / Excel Data Wizard")
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    let Some(ds) = this.default_datasource() else {
+                                        this.set_notice(
+                                            "Create a Data Source first to import data",
+                                            cx,
+                                        );
+                                        return;
+                                    };
+                                    let weak = cx.weak_entity();
+                                    open_import_wizard(
+                                        ds,
+                                        Rc::new(move |target_ds, stmts, _, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                if let Some(exec) = this.hooks.execute_sql.clone() {
+                                                    let count = stmts.len();
+                                                    for stmt in stmts {
+                                                        exec(
+                                                            target_ds.clone(),
+                                                            stmt,
+                                                            Vec::new(),
+                                                            Box::new(|_, _| {}),
+                                                            cx,
+                                                        );
+                                                    }
+                                                    this.set_notice(
+                                                        format!(
+                                                            "Executed {count} import statement(s)"
+                                                        ),
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        }),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("tb-new-console")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::empty().path("icons/square-terminal.svg"))
+                                .tooltip(tooltip_with_shortcut(
+                                    "New SQL Console",
+                                    SHORTCUT_NEW_CONSOLE,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(NewSqlConsole), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("tb-goto-obj")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::empty().path("icons/search.svg"))
+                                .tooltip(tooltip_with_shortcut(
+                                    "Go to Database Object",
+                                    SHORTCUT_GOTO_OBJECT,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(GotoDatabaseObject), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("tb-palette")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::empty().path("icons/settings-2.svg"))
+                                .tooltip(tooltip_with_shortcut(
+                                    "Command Palette",
+                                    SHORTCUT_COMMAND_PALETTE,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(OpenCommandPalette), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("tb-notebook")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::empty().path("icons/book-open.svg"))
+                                .tooltip("Open SQL Notebook Mode (P7-01)")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(OpenNotebook), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("tb-settings")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                                .tooltip(tooltip_with_shortcut("Settings", SHORTCUT_SETTINGS))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(OpenSettings), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("tb-theme")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::empty().path(theme_icon))
+                                .tooltip(tooltip_with_shortcut(
+                                    "Toggle Light / Dark Theme",
+                                    SHORTCUT_TOGGLE_THEME,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(ToggleTheme), cx)
+                                }),
+                        ),
+                ),
+        )
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mono = theme.mono_font_family.clone();
+        let muted = theme.muted_foreground;
+        let success = theme.success;
+        let left_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Left);
+        let bottom_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
+        let right_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Right);
+
+        let hud_text = if self.show_memory_hud {
+            let rss_part = self
+                .telemetry
+                .rss_mb
+                .map(|mb| format!("RSS {mb:.1} MB"))
+                .unwrap_or_else(|| "RSS n/a".to_string());
+            let boot_part = self
+                .telemetry
+                .startup_ms
+                .map(|ms| format!(" • {ms:.0} ms"))
+                .unwrap_or_default();
+            Some(format!(
+                "{rss_part} • {} conn{boot_part}",
+                self.telemetry.active_connections
+            ))
+        } else {
+            None
+        };
+
+        StatusBar::new()
+            .left(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Button::new("sb-left-dock")
+                            .ghost()
+                            .xsmall()
+                            .selected(left_open)
+                            .icon(Icon::empty().path("icons/panel-left.svg"))
+                            .tooltip(tooltip_with_shortcut(
+                                "Toggle Database Explorer",
+                                SHORTCUT_LEFT_DOCK,
+                            ))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ToggleLeftDock), cx)
+                            }),
+                    )
+                    .child(
+                        Button::new("sb-bottom-dock")
+                            .ghost()
+                            .xsmall()
+                            .selected(bottom_open)
+                            .icon(Icon::empty().path("icons/panel-bottom.svg"))
+                            .tooltip(tooltip_with_shortcut(
+                                "Toggle Bottom Drawer",
+                                SHORTCUT_BOTTOM_DOCK,
+                            ))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ToggleBottomDock), cx)
+                            }),
+                    )
+                    .child(
+                        Button::new("sb-right-dock")
+                            .ghost()
+                            .xsmall()
+                            .selected(right_open)
+                            .icon(Icon::empty().path("icons/panel-right.svg"))
+                            .tooltip(tooltip_with_shortcut(
+                                "Toggle Right Inspector",
+                                SHORTCUT_RIGHT_DOCK,
+                            ))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ToggleRightDock), cx)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(success)
+                            .ml_1(),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(self.status_message.clone()),
+                    ),
+            )
+            .right(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .when(self.telemetry.reduce_motion, |this| {
+                        this.child(div().text_xs().text_color(muted).child("Reduce Motion"))
+                    })
+                    .when_some(hud_text, |this, text| {
+                        this.child(
+                            Button::new("sb-memory-hud")
+                                .ghost()
+                                .xsmall()
+                                .font_family(mono)
+                                .font_features(tabular_nums())
+                                .icon(Icon::empty().path("icons/memory-stick.svg"))
+                                .label(text)
+                                .tooltip("Click to reclaim OS memory and refresh RSS reading")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(ReclaimMemory), cx)
+                                }),
+                        )
+                    }),
+            )
+    }
+}
+
+impl Focusable for WorkspaceShell {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for WorkspaceShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let fg = theme.foreground;
+
+        v_flex()
+            .id("rudmes-shell-root")
+            .key_context("WorkspaceShell")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .on_action(cx.listener(|_, _: &OpenCommandPalette, window, cx| {
+                open_command_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
+                this.open_ds_dialog(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewSqlConsole, window, cx| {
+                let ds = this.default_datasource();
+                let n = this.next_console_num;
+                let _ = this.open_console_tab(
+                    None,
+                    format!("console_{n}.sql"),
+                    "-- Write SQL and press ⌘↩ to run\n".into(),
+                    ds,
+                    None,
+                    window,
+                    cx,
+                );
+                this.set_notice("Opened new SQL console", cx);
+            }))
+            .on_action(cx.listener(|this, _: &GotoDatabaseObject, window, cx| {
+                let weak = cx.weak_entity();
+                let cat = this.hooks.catalog_store.clone();
+                open_goto_object_dialog(
+                    cat,
+                    Rc::new(move |oid, window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.show_quick_doc(oid, window, cx));
+                    }),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &QuickDoc, window, cx| {
+                if let Some(oid) = this.explorer.read(cx).selected_object_id() {
+                    this.show_quick_doc(oid, window, cx);
+                } else {
+                    this.set_notice("Select an object in Database Explorer first", cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RefreshCatalog, _, cx| {
+                if let Some(cfg) = this.default_datasource() {
+                    this.trigger_refresh(cfg, cx);
+                } else {
+                    this.set_notice("No data sources configured yet", cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenHistory, window, cx| {
+                this.history.update(cx, |h, cx| h.reload(cx));
+                this.open_bottom_drawer("History", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AttachFolder, window, cx| {
+                this.files.update(cx, |f, cx| f.reload(cx));
+                this.toggle_dock(DockPlacement::Left, "Files", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TryDemoDb, window, cx| {
+                let Some(hook) = this.hooks.seed_demo_db.clone() else {
+                    this.set_notice("Demo DB hook unavailable", cx);
+                    return;
+                };
+                this.set_notice("Creating sample SQLite Demo DB…", cx);
+                let weak = cx.weak_entity();
+                let _ = window;
+                hook(
+                    Box::new(move |res, cx| {
+                        let _ = weak.update(cx, |this, cx| match res {
+                            Ok(cfg) => {
+                                this.reload_datasources(cx);
+                                this.explorer.update(cx, |e, cx| e.expand_and_reload(cfg.id, cx));
+                                this.refresh_telemetry(cx);
+                                this.set_notice("Demo SQLite DB ready — press ⌘T for SQL Console or ⌘O to search!", cx);
+                            }
+                            Err(err) => {
+                                this.push_log(OutputLevel::Error, format!("Demo DB failed: {err}"));
+                                this.status_message = SharedString::from(format!("Demo DB error: {err}"));
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLeftDock, window, cx| {
+                this.toggle_dock(DockPlacement::Left, "Explorer", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBottomDock, window, cx| {
+                this.toggle_dock(DockPlacement::Bottom, "Bottom Drawer", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRightDock, window, cx| {
+                this.toggle_dock(DockPlacement::Right, "Inspector", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
+                let next = if cx.theme().mode.is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
+                apply_rudmes_theme(next, Some(window), cx);
+                if let Some(store) = &this.store {
+                    let mode_str = if next.is_dark() { "dark" } else { "light" };
+                    let _ = store.set_setting("theme_mode", &mode_str.to_string());
+                }
+                this.set_notice(format!("Switched to {} theme", if next.is_dark() { "Dark" } else { "Light" }), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMemoryHud, _, cx| {
+                this.show_memory_hud = !this.show_memory_hud;
+                if let Some(store) = &this.store {
+                    let _ = store.set_setting("show_memory_hud", &this.show_memory_hud);
+                }
+                this.refresh_telemetry(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReclaimMemory, _, cx| {
+                let before = (this.hooks.read_rss_mb)();
+                (this.hooks.reclaim_memory)();
+                let after = (this.hooks.read_rss_mb)();
+                this.telemetry.rss_mb = after;
+                let msg = match (before, after) {
+                    (Some(b), Some(a)) => format!("Reclaimed OS memory ({b:.1} → {a:.1} MB RSS)"),
+                    _ => "Requested OS memory reclaim".to_string(),
+                };
+                this.set_notice(msg, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowResultsPanel, window, cx| {
+                this.open_bottom_drawer("Results", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowServicesPanel, window, cx| {
+                this.refresh_services(cx);
+                this.open_bottom_drawer("Services", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowOutputPanel, window, cx| {
+                this.open_bottom_drawer("Output", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowHistoryPanel, window, cx| {
+                this.history.update(cx, |h, cx| h.reload(cx));
+                this.open_bottom_drawer("History", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowExplainPanel, window, cx| {
+                this.open_bottom_drawer("Explain", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowProblemsPanel, window, cx| {
+                this.open_bottom_drawer("Problems", window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &ImportDataGrip, window, cx| {
+                let weak = cx.weak_entity();
+                open_local_file_dialog(
+                    Rc::new(move |path, _w, cx| {
+                        let _ = weak.update(cx, |this, cx| match std::fs::read_to_string(&path) {
+                            Ok(xml) => {
+                                let report = rudmes_io::import_datagrip_xml(&xml);
+                                let mut saved = 0usize;
+                                for cfg in report.imported {
+                                    if let Some(st) = &this.hooks.datasource_store
+                                        && st.upsert(DataSourceScope::Global, &cfg).is_ok()
+                                    {
+                                        saved += 1;
+                                    }
+                                }
+                                this.reload_datasources(cx);
+                                this.set_notice(
+                                    format!(
+                                        "Imported {saved} DataGrip data source(s) (enter passwords into Keychain); {} skipped",
+                                        report.skipped.len()
+                                    ),
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                this.push_log(OutputLevel::Error, format!("Import failed: {err}"));
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|_, _: &OpenFile, window, cx| {
+                let weak = cx.weak_entity();
+                open_local_file_dialog(
+                    Rc::new(move |path, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_local_data_file(&path, window, cx);
+                        });
+                    }),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ExecuteQuery, _, cx| {
+                this.set_notice("Open a SQL Console (⌘T) to run statements", cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunScript, _, cx| {
+                this.set_notice("Open a SQL Console (⌘T) to run scripts", cx);
+            }))
+            .on_action(cx.listener(|this, _: &CancelQuery, _, cx| {
+                if let Some(ds) = this.default_datasource() {
+                    this.cancel_ds_query(ds.id, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ColumnsList, _, cx| {
+                this.set_notice("Grid Columns List arrives in Phase 3 (P3-06)", cx);
+            }))
+            .on_action(cx.listener(|this, _: &CommitChanges, _, cx| {
+                if let Some(ds) = this.default_datasource() {
+                    this.commit_ds(ds.id, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RollbackChanges, _, cx| {
+                if let Some(ds) = this.default_datasource() {
+                    this.rollback_ds(ds.id, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTxMode, _, cx| {
+                this.set_notice("Open a SQL Console (⌘T) to toggle Tx mode", cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBookmark, _, cx| {
+                this.set_notice("Open a SQL Console (⌘T) to bookmark lines", cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
+                let target = this
+                    .active_console_id
+                    .as_deref()
+                    .and_then(|aid| this.consoles.iter().find(|(id, _)| id == aid))
+                    .or_else(|| this.consoles.last());
+                if let Some((_, con)) = target {
+                    con.update(cx, |c, cx| c.format_buffer(window, cx));
+                    this.set_notice("Formatted SQL buffer", cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ScrollFromEditor, window, cx| {
+                let target = this
+                    .active_console_id
+                    .as_deref()
+                    .and_then(|aid| this.consoles.iter().find(|(id, _)| id == aid))
+                    .or_else(|| this.consoles.last());
+                if let Some((_, con)) = target {
+                    let sql = con.read(cx).sql_text(cx);
+                    let pos = con.read(cx).cursor_offset(cx);
+                    if let Some(ident) = identifier_at_offset(&sql, pos) {
+                        this.explorer
+                            .update(cx, |ex, cx| ex.focus_object_by_name(&ident, window, cx));
+                        this.set_notice(format!("Synced Explorer to '{ident}'"), cx);
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectInDatabaseView, window, cx| {
+                this.dock_area
+                    .update(cx, |area, cx| area.toggle_dock(DockPlacement::Left, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenNotebook, window, cx| {
+                let panel = cx.new(|cx| SqlNotebookPanel::new(None, window, cx));
+                this.dock_area.update(cx, |area, cx| {
+                    area.add_panel(panel, DockPlacement::Center, None, window, cx);
+                });
+                this.set_notice("Opened SQL Notebook", cx);
+            }))
+            .on_action(cx.listener(|_, _: &OpenSettings, window, cx| {
+                let preset = if cx.theme().mode.is_dark() {
+                    ThemePreset::Dark
+                } else {
+                    ThemePreset::Light
+                };
+                open_settings_dialog(preset, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AiInlinePrompt, window, cx| {
+                let ds_opt = this.default_datasource();
+                let ddl_preview = ds_opt
+                    .as_ref()
+                    .zip(this.hooks.catalog_store.as_ref())
+                    .and_then(|(ds, cat)| cat.list_objects(ds.id, None, None, 20).ok())
+                    .map(|objs| {
+                        objs.into_iter()
+                            .map(|o| format!("-- {}.{}", o.schema_name, o.name))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                let ai_hook = this.hooks.ai_prompt.clone();
+                let ai_enabled = ai_hook.is_some();
+                let weak = cx.weak_entity();
+                open_ai_prompt_dialog(
+                    ddl_preview,
+                    ai_enabled,
+                    Rc::new(move |mode, prompt, _, cx| {
+                        let Some(hook) = ai_hook.clone() else {
+                            return;
+                        };
+                        let weak_inner = weak.clone();
+                        let ds_id = ds_opt.as_ref().map(|d| d.id).unwrap_or_default();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.set_notice(format!("Running AI {mode} (schema-only)…"), cx);
+                        });
+                        hook(
+                            ds_id,
+                            mode,
+                            prompt,
+                            Box::new(move |res, cx| {
+                                let _ = weak_inner.update(cx, |this, cx| match res {
+                                    Ok(sql) => {
+                                        let target = this
+                                            .active_console_id
+                                            .as_deref()
+                                            .and_then(|aid| {
+                                                this.consoles.iter().find(|(id, _)| id == aid)
+                                            })
+                                            .or_else(|| this.consoles.last())
+                                            .cloned();
+                                        if let Some((_, con)) = target {
+                                            con.update(cx, |c, cx| {
+                                                c.set_ghost_suggestion(sql, "BYOK", cx);
+                                            });
+                                            this.set_notice(
+                                                "AI suggestion ready (Accept Tab / Word ⌘→ / Dismiss)",
+                                                cx,
+                                            );
+                                        } else {
+                                            this.set_notice("AI returned SQL — open a console (⌘T)", cx);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        this.set_notice(format!("AI error: {err}"), cx);
+                                    }
+                                });
+                            }),
+                            cx,
+                        );
+                    }),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &QuitApp, window, cx| {
+                let pending_tx = (this.hooks.uncommitted_tx_count)();
+                if pending_tx > 0
+                    && let Some(quit_tx) = this.hooks.quit_with_tx.clone()
+                {
+                    open_quit_confirm_dialog(
+                        pending_tx,
+                        Rc::new(move |choice, cx| {
+                            if choice != QuitChoice::Cancel {
+                                quit_tx(choice, cx);
+                            }
+                        }),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                if let Some(store) = &this.store {
+                    let _ = store.checkpoint_wal();
+                }
+                (this.hooks.request_quit)(cx);
+            }))
+            .child(self.render_title_bar(cx))
+            .child(div().flex_1().min_h_0().w_full().child(self.dock_area.clone()))
+            .child(self.render_status_bar(cx))
+    }
+}
+
+fn current_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}

@@ -1,0 +1,958 @@
+//! Native desktop entrypoint for `rudmes` (Rust + GPUI).
+
+mod crash;
+mod logging;
+mod memory;
+mod tokio_bridge;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use anyhow::Result;
+use gpui::{
+    AppContext as _, Bounds, Menu, MenuItem, SystemMenuType, WindowBounds, WindowOptions, px, size,
+};
+use gpui_component::theme::ThemeMode;
+use gpui_component::{Root, TitleBar};
+use rudmes_core::{DataSourceConfig, DialectId};
+use rudmes_crypto::{KeychainStore, SecretStore, default_secret_key_id};
+use rudmes_driver::{ConnectionManager, DriverRegistry, SessionState, parse_connection_url};
+use rudmes_driver_mysql::MySqlDriver;
+use rudmes_driver_postgres::PostgresDriver;
+use rudmes_driver_sqlite::{SqliteDriver, seed_demo_database};
+use rudmes_grid::ChunkedColumnStore;
+use rudmes_introspect::IntrospectionOrchestrator;
+use rudmes_ssh::{HostKeyChallenge, HostKeyDecision};
+use rudmes_storage::{CatalogStore, DataSourceStore, HistoryStore, StateStore, default_data_dir};
+use rudmes_ui::{
+    ConnectionTestResult, ExplainViewNode, GotoDatabaseObject, NewConnection, NewSqlConsole,
+    OpenCommandPalette, OpenFile, OpenHistory, OpenNotebook, OpenSettings, QueryRunOutcome,
+    QuickDoc, QuitApp, QuitChoice, ReclaimMemory, RefreshCatalog, RefreshResult, ScrollFromEditor,
+    ServiceRow, ShellHooks, TofuChoice, ToggleBottomDock, ToggleLeftDock, ToggleRightDock,
+    ToggleTheme, WorkspaceShell, apply_rudmes_theme, default_key_bindings, open_ssh_tofu_dialog,
+};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_bridge::TokioBridge;
+
+fn parse_smoke_exit_ms() -> Option<u64> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--smoke-exit-after-ms" {
+            return args.next().and_then(|v| v.parse::<u64>().ok());
+        }
+        if let Some(rest) = arg.strip_prefix("--smoke-exit-after-ms=") {
+            return rest.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn explain_to_view(node: rudmes_driver::ExplainNode) -> ExplainViewNode {
+    ExplainViewNode {
+        operator: node.operator,
+        relation: node.relation,
+        estimated_cost: node.estimated_cost,
+        estimated_rows: node.estimated_rows,
+        actual_time_ms: node.actual_time_ms,
+        actual_rows: node.actual_rows,
+        detail: node.detail,
+        children: node.children.into_iter().map(explain_to_view).collect(),
+    }
+}
+
+fn build_app_menus() -> Vec<Menu> {
+    vec![
+        Menu::new("rudmes").items(vec![
+            MenuItem::action("Command Palette…", OpenCommandPalette),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit rudmes", QuitApp),
+        ]),
+        Menu::new("File").items(vec![
+            MenuItem::action("New Connection…", NewConnection),
+            MenuItem::action("New SQL Console", NewSqlConsole),
+            MenuItem::action("New SQL Notebook", OpenNotebook),
+            MenuItem::action("Open File…", OpenFile),
+        ]),
+        Menu::new("Navigate").items(vec![
+            MenuItem::action("Go to Database Object…", GotoDatabaseObject),
+            MenuItem::action("Query History…", OpenHistory),
+            MenuItem::action("Quick Documentation", QuickDoc),
+            MenuItem::action("Refresh Catalog", RefreshCatalog),
+            MenuItem::action("Scroll From Editor", ScrollFromEditor),
+            MenuItem::separator(),
+            MenuItem::action("Command Palette…", OpenCommandPalette),
+        ]),
+        Menu::new("View").items(vec![
+            MenuItem::action("Toggle Database Explorer", ToggleLeftDock),
+            MenuItem::action("Toggle Bottom Drawer", ToggleBottomDock),
+            MenuItem::action("Toggle Right Inspector", ToggleRightDock),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Light / Dark Theme", ToggleTheme),
+            MenuItem::action("Reclaim OS Memory", ReclaimMemory),
+        ]),
+    ]
+}
+
+fn build_ai_prompt_hook(
+    _catalog: Option<CatalogStore>,
+    _bridge: TokioBridge,
+) -> Option<rudmes_ui::AiPromptHook> {
+    #[cfg(feature = "ai")]
+    {
+        let mgr = Arc::new(rudmes_ai::CopilotManager::new(
+            rudmes_ai::CopilotConfig::default(),
+        ));
+        let keychain = Arc::new(KeychainStore::new("com.rudmes.desktop"));
+        Some(Arc::new(move |ds_id, mode, prompt, done, cx| {
+            let _ = mgr.state();
+            let catalog = _catalog.clone();
+            let keychain = keychain.clone();
+            _bridge.spawn_to_gpui(
+                cx,
+                move |_| async move {
+                    let provider = match std::env::var("RUDMES_AI_PROVIDER")
+                        .unwrap_or_else(|_| "ollama".into())
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "openai" => rudmes_ai::AiProvider::OpenAi,
+                        "anthropic" => rudmes_ai::AiProvider::Anthropic,
+                        "gemini" => rudmes_ai::AiProvider::Gemini,
+                        _ => rudmes_ai::AiProvider::Ollama,
+                    };
+                    let mut cfg = rudmes_ai::ByokConfig {
+                        provider,
+                        enabled: std::env::var("RUDMES_AI_ENABLED")
+                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .unwrap_or(false),
+                        ..Default::default()
+                    };
+                    if let Ok(url) = std::env::var("RUDMES_AI_ENDPOINT")
+                        && !url.trim().is_empty()
+                    {
+                        cfg.endpoint_url = url;
+                    }
+                    if let Ok(model) = std::env::var("RUDMES_AI_MODEL")
+                        && !model.trim().is_empty()
+                    {
+                        cfg.model = model;
+                    }
+                    let api_key = keychain.get_secret("ai_byok_api_key").ok().flatten();
+                    let ddl = catalog
+                        .as_ref()
+                        .and_then(|cat| {
+                            let objs = cat.list_objects(ds_id, None, None, 20).ok()?;
+                            let names: Vec<String> = objs.into_iter().map(|o| o.name).collect();
+                            Some(rudmes_ai::build_schema_context_ddl(
+                                cat, ds_id, &names, 4000,
+                            ))
+                        })
+                        .unwrap_or_default();
+                    let sql_mode = match mode.as_str() {
+                        "Explain" => rudmes_ai::SqlPromptMode::Explain,
+                        "Optimize" => rudmes_ai::SqlPromptMode::Optimize,
+                        "Fix" => rudmes_ai::SqlPromptMode::Fix,
+                        _ => rudmes_ai::SqlPromptMode::Generate,
+                    };
+                    let full_prompt = rudmes_ai::build_sql_prompt(sql_mode, &ddl, &prompt);
+                    rudmes_ai::complete_byok(&cfg, api_key.as_ref(), &full_prompt)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+                move |res, cx| {
+                    cx.update(|cx| done(res, cx));
+                },
+            );
+        }))
+    }
+    #[cfg(not(feature = "ai"))]
+    {
+        None
+    }
+}
+
+fn build_driver_registry() -> Arc<DriverRegistry> {
+    let mut registry = DriverRegistry::new();
+    registry.register(Arc::new(SqliteDriver::new()));
+    registry.register(Arc::new(PostgresDriver::new()));
+    registry.register(Arc::new(MySqlDriver::new()));
+    #[cfg(feature = "tier2-duckdb")]
+    registry.register(Arc::new(rudmes_driver_duckdb::DuckDbDriver::new()));
+    #[cfg(feature = "tier2-mssql")]
+    registry.register(Arc::new(rudmes_driver_mssql::MsSqlDriver::new()));
+    #[cfg(feature = "tier2-mongo")]
+    registry.register(Arc::new(rudmes_driver_mongo::MongoDriver::new()));
+    #[cfg(feature = "tier2-redis")]
+    registry.register(Arc::new(rudmes_driver_redis::RedisDriver::new()));
+    #[cfg(feature = "tier2-clickhouse")]
+    registry.register(Arc::new(rudmes_driver_clickhouse::ClickHouseDriver::new()));
+    #[cfg(feature = "tier3-all")]
+    for drv in rudmes_driver_tier3::enabled_tier3_drivers() {
+        registry.register(drv);
+    }
+    Arc::new(registry)
+}
+
+fn parse_cli_files() -> Vec<String> {
+    let mut files = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--smoke-exit-after-ms" {
+            let _ = args.next();
+            continue;
+        }
+        if arg.starts_with("--") {
+            continue;
+        }
+        files.push(arg);
+    }
+    files
+}
+
+fn main() -> Result<()> {
+    // Enable eager mimalloc page decommit so closed large result tabs immediately
+    // return >85% of their `phys_footprint` back to macOS (`P3-20`).
+    mimalloc::option_set(5, 1);
+    mimalloc::option_set(15, 0);
+    crash::install_crash_reporter();
+    let boot_start = Instant::now();
+    let smoke_exit_ms = parse_smoke_exit_ms();
+    let cli_files = parse_cli_files();
+    let _logging_guard = logging::init_logging()?;
+
+    let store = match StateStore::open_default() {
+        Ok(store) => {
+            tracing::info!(
+                path = ?store.path(),
+                version = ?store.schema_version().ok(),
+                "opened local state store"
+            );
+            Some(store)
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "continuing without persistent state store");
+            None
+        }
+    };
+
+    let catalog_store = CatalogStore::open_default().ok();
+    let history_store = HistoryStore::open_default().ok();
+    let datasource_store = DataSourceStore::open_default(None).ok();
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(KeychainStore::default());
+    let registry = build_driver_registry();
+    let (tofu_tx, tofu_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        HostKeyChallenge,
+        std::sync::mpsc::SyncSender<HostKeyDecision>,
+    )>();
+    let conn_manager = Arc::new(ConnectionManager::new(registry, secrets.clone()));
+    conn_manager.set_default_host_key_prompt(Arc::new(move |challenge| {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if tofu_tx.send((challenge, reply_tx)).is_err() {
+            return HostKeyDecision::Reject;
+        }
+        let wait_reply = || reply_rx.recv().unwrap_or(HostKeyDecision::Reject);
+        if matches!(
+            tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+        ) {
+            tokio::task::block_in_place(wait_reply)
+        } else {
+            wait_reply()
+        }
+    }));
+    let tofu_rx_slot = Arc::new(parking_lot::Mutex::new(Some(tofu_rx)));
+    let introspector = catalog_store
+        .clone()
+        .map(|cat| Arc::new(IntrospectionOrchestrator::new(cat)));
+
+    let bridge = TokioBridge::new()?;
+    let saved_window = store
+        .as_ref()
+        .and_then(|s| s.load_window_state().ok().flatten())
+        .unwrap_or_default();
+    let saved_theme = store
+        .as_ref()
+        .and_then(|s| s.get_setting::<String>("theme_mode").ok().flatten());
+
+    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    let bridge_for_quit = bridge.clone();
+    let store_for_quit = store.clone();
+    let hist_for_quit = history_store.clone();
+    let manager_for_quit = conn_manager.clone();
+
+    app.run(move |cx| {
+        gpui_component::init(cx);
+        cx.bind_keys(default_key_bindings());
+        cx.set_menus(build_app_menus());
+
+        cx.on_app_quit({
+            let bridge = bridge_for_quit.clone();
+            let store = store_for_quit.clone();
+            let hist = hist_for_quit.clone();
+            let manager = manager_for_quit.clone();
+            move |_| {
+                tracing::info!(
+                    active_tasks = bridge.active_task_count(),
+                    active_conns = manager.active_connection_count(),
+                    "graceful shutdown: cancelling tasks and closing DB/SSH sessions"
+                );
+                bridge.cancel_all();
+                let mgr = manager.clone();
+                let st = store.clone();
+                let hst = hist.clone();
+                async move {
+                    mgr.shutdown_all().await;
+                    if let Some(store) = st
+                        && let Err(err) = store.checkpoint_wal()
+                    {
+                        tracing::warn!(error = %err, "failed to checkpoint state WAL on quit");
+                    }
+                    if let Some(history) = hst
+                        && let Err(err) = history.checkpoint_wal()
+                    {
+                        tracing::warn!(error = %err, "failed to checkpoint history WAL on quit");
+                    }
+                }
+            }
+        })
+        .detach();
+
+        cx.on_window_closed(|cx, _id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let initial_mode = match saved_theme.as_deref() {
+            Some("dark") => ThemeMode::Dark,
+            Some("light") => ThemeMode::Light,
+            _ => ThemeMode::from(cx.window_appearance()),
+        };
+        apply_rudmes_theme(initial_mode, None, cx);
+
+        let bounds = Bounds::centered(
+            None,
+            size(px(saved_window.width), px(saved_window.height)),
+            cx,
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(760.0), px(520.0))),
+            ..TitleBar::window_options()
+        };
+
+        let store_for_win = store.clone();
+        let bridge_for_smoke = bridge.clone();
+        let bridge_for_hooks = bridge.clone();
+        let ds_store_for_hooks = datasource_store.clone();
+        let cat_store_for_hooks = catalog_store.clone();
+        let hist_store_for_hooks = history_store.clone();
+        let secrets_for_hooks = secrets.clone();
+        let manager_for_hooks = conn_manager.clone();
+        let introspector_for_hooks = introspector.clone();
+        let tofu_rx_for_win = tofu_rx_slot.clone();
+
+        cx.open_window(options, move |window, cx| {
+            if let Some(mut tofu_rx) = tofu_rx_for_win.lock().take() {
+                let win_handle = window.window_handle();
+                cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                    while let Some((challenge, reply_tx)) = tofu_rx.recv().await {
+                        let opened = win_handle.update(cx, |_, window, cx| {
+                            open_ssh_tofu_dialog(
+                                challenge.host,
+                                challenge.port,
+                                challenge.algorithm,
+                                challenge.fingerprint_sha256,
+                                Rc::new(move |choice| {
+                                    let decision = match choice {
+                                        TofuChoice::AcceptOnce => HostKeyDecision::AcceptOnce,
+                                        TofuChoice::AcceptAndSave => HostKeyDecision::AcceptAndSave,
+                                        TofuChoice::Reject => HostKeyDecision::Reject,
+                                    };
+                                    let _ = reply_tx.send(decision);
+                                }),
+                                window,
+                                cx,
+                            );
+                        });
+                        if opened.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            let mgr_active = manager_for_hooks.clone();
+            let mgr_conn = manager_for_hooks.clone();
+            let mgr_svc = manager_for_hooks.clone();
+            let mgr_tx = manager_for_hooks.clone();
+            let mgr_qtx = manager_for_hooks.clone();
+            let mgr_reset = manager_for_hooks.clone();
+            let ds_save = ds_store_for_hooks.clone();
+            let sec_save = secrets_for_hooks.clone();
+            let ds_del = ds_store_for_hooks.clone();
+            let cat_del = cat_store_for_hooks.clone();
+            let sec_del = secrets_for_hooks.clone();
+            let mgr_del = manager_for_hooks.clone();
+            let br_del = bridge_for_hooks.clone();
+            let br_qtx = bridge_for_hooks.clone();
+
+            let br_test = bridge_for_hooks.clone();
+            let mgr_test = manager_for_hooks.clone();
+            let br_ref = bridge_for_hooks.clone();
+            let mgr_ref = manager_for_hooks.clone();
+            let intro_ref = introspector_for_hooks.clone();
+            let br_demo = bridge_for_hooks.clone();
+            let mgr_demo = manager_for_hooks.clone();
+            let ds_demo = ds_store_for_hooks.clone();
+            let intro_demo = introspector_for_hooks.clone();
+            let br_exec = bridge_for_hooks.clone();
+            let mgr_exec = manager_for_hooks.clone();
+            let br_fetch = bridge_for_hooks.clone();
+            let mgr_fetch = manager_for_hooks.clone();
+            let br_exp = bridge_for_hooks.clone();
+            let mgr_exp = manager_for_hooks.clone();
+            let br_cancel = bridge_for_hooks.clone();
+            let mgr_cancel = manager_for_hooks.clone();
+            let br_btx = bridge_for_hooks.clone();
+            let mgr_btx = manager_for_hooks.clone();
+            let br_ctx = bridge_for_hooks.clone();
+            let mgr_ctx = manager_for_hooks.clone();
+            let br_rtx = bridge_for_hooks.clone();
+            let mgr_rtx = manager_for_hooks.clone();
+            let br_disc = bridge_for_hooks.clone();
+            let mgr_disc = manager_for_hooks.clone();
+
+            let hooks = ShellHooks {
+                read_rss_mb: Arc::new(memory::current_rss_mb),
+                reclaim_memory: Arc::new(memory::reclaim_os_memory),
+                active_connections: Arc::new(move || mgr_active.active_connection_count()),
+                is_ds_connected: Arc::new(move |ds_id| {
+                    matches!(
+                        mgr_conn.session_state(ds_id),
+                        SessionState::Ready | SessionState::Executing | SessionState::InTransaction
+                    )
+                }),
+                list_services: Arc::new(move || {
+                    mgr_svc
+                        .session_snapshots()
+                        .into_iter()
+                        .map(|s| ServiceRow {
+                            ds_id: s.ds_id,
+                            ds_name: s.ds_name,
+                            state_label: s.state.label().to_string(),
+                            in_transaction: s.in_transaction,
+                            is_broken: s.state == SessionState::Broken,
+                            read_only: s.read_only,
+                            last_error: s.last_error,
+                        })
+                        .collect()
+                }),
+                uncommitted_tx_count: Arc::new(move || {
+                    mgr_tx
+                        .session_snapshots()
+                        .into_iter()
+                        .filter(|s| s.in_transaction)
+                        .count()
+                }),
+                request_quit: Arc::new(|cx| cx.quit()),
+                quit_with_tx: Some(Arc::new(move |choice, cx| {
+                    let mgr = mgr_qtx.clone();
+                    br_qtx.spawn_to_gpui(
+                        cx,
+                        move |_| async move {
+                            for snap in mgr.session_snapshots() {
+                                if snap.in_transaction {
+                                    match choice {
+                                        QuitChoice::CommitAndQuit => {
+                                            let _ = mgr.commit(snap.ds_id).await;
+                                        }
+                                        QuitChoice::RollbackAndQuit => {
+                                            let _ = mgr.rollback(snap.ds_id).await;
+                                        }
+                                        QuitChoice::Cancel => return,
+                                    }
+                                }
+                            }
+                        },
+                        |(), cx| cx.update(|cx| cx.quit()),
+                    );
+                })),
+                parse_url: Arc::new(|raw| parse_connection_url(raw).map_err(|e| e.to_string())),
+                save_datasource: Arc::new(move |mut req| {
+                    let store = ds_save
+                        .as_ref()
+                        .ok_or_else(|| "Data source store unavailable".to_string())?;
+                    if let Some(pw) = req.password.take() {
+                        let key_id = default_secret_key_id(req.config.id, "db");
+                        sec_save
+                            .set_secret(&key_id, &pw)
+                            .map_err(|e| e.to_string())?;
+                        req.config.secret_key_id = Some(key_id);
+                    }
+                    if let Some(ssh_pw) = req.ssh_secret.take()
+                        && let Some(ssh) = req.config.ssh.as_mut()
+                    {
+                        let key_id = default_secret_key_id(req.config.id, "ssh");
+                        sec_save
+                            .set_secret(&key_id, &ssh_pw)
+                            .map_err(|e| e.to_string())?;
+                        ssh.secret_key_id = Some(key_id);
+                    }
+                    store
+                        .upsert(req.scope, &req.config)
+                        .map_err(|e| e.to_string())?;
+                    Ok(req.config)
+                }),
+                delete_datasource: Arc::new(move |ds_id| {
+                    if let Some(store) = &ds_del {
+                        let _ = store.remove(ds_id);
+                    }
+                    if let Some(cat) = &cat_del {
+                        let _ = cat.forget_datasource(ds_id);
+                    }
+                    let _ = sec_del.delete_secret(&default_secret_key_id(ds_id, "db"));
+                    let _ = sec_del.delete_secret(&default_secret_key_id(ds_id, "ssh"));
+                    let mgr = mgr_del.clone();
+                    let _ = br_del.spawn_cancellable(move |_| async move {
+                        mgr.disconnect(ds_id).await;
+                    });
+                    Ok(())
+                }),
+                test_connection: Arc::new(move |cfg, pw, ssh_pw, out, window, cx| {
+                    let mgr = mgr_test.clone();
+                    let window_handle = window.window_handle();
+                    br_test.spawn_to_gpui(
+                        cx,
+                        move |_| async move {
+                            mgr.test_connection(&cfg, pw, ssh_pw, None).await
+                        },
+                        move |res, cx| {
+                            *out.write() = Some(match res {
+                                Ok(diag) => ConnectionTestResult {
+                                    ok: true,
+                                    summary: format!(
+                                        "Connected: {} • {:.1} ms{}",
+                                        diag.server_version,
+                                        diag.latency_ms,
+                                        if diag.tls_active { " • TLS" } else { "" }
+                                    ),
+                                    remediation: None,
+                                },
+                                Err(err) => ConnectionTestResult {
+                                    ok: false,
+                                    summary: err.message,
+                                    remediation: err.remediation,
+                                },
+                            });
+                            let _ = window_handle.update(cx, |_, window, _| window.refresh());
+                        },
+                    );
+                }),
+                refresh_datasource: intro_ref.map(|orch| {
+                    let hook: rudmes_ui::shell::RefreshDataSourceHook =
+                        Arc::new(move |cfg, done, cx| {
+                            let mgr = mgr_ref.clone();
+                            let orch = orch.clone();
+                            let ds_id = cfg.id;
+                            let ds_name = cfg.name.clone();
+                            br_ref.spawn_to_gpui(
+                                cx,
+                                move |_| async move {
+                                    let session = mgr.ensure_connected(&cfg, None).await?;
+                                    let driver = mgr.driver(cfg.dialect)?;
+                                    orch.introspect_all(&cfg, driver.as_ref(), session.as_ref())
+                                        .await
+                                },
+                                move |res, cx| {
+                                    let payload = match res {
+                                        Ok(count) => RefreshResult {
+                                            ds_id,
+                                            ds_name: ds_name.clone(),
+                                            ok: true,
+                                            message: format!(
+                                                "Introspected '{ds_name}': {count} objects cached"
+                                            ),
+                                        },
+                                        Err(err) => RefreshResult {
+                                            ds_id,
+                                            ds_name: ds_name.clone(),
+                                            ok: false,
+                                            message: format!("Refresh '{ds_name}' failed: {err}"),
+                                        },
+                                    };
+                                    cx.update(|cx| done(payload, cx));
+                                },
+                            );
+                        });
+                    hook
+                }),
+                seed_demo_db: intro_demo.map(|orch| {
+                    let hook: rudmes_ui::shell::SeedDemoDbHook = Arc::new(move |done, cx| {
+                        let mgr = mgr_demo.clone();
+                        let ds_store = ds_demo.clone();
+                        let orch = orch.clone();
+                        br_demo.spawn_to_gpui(
+                            cx,
+                            move |_| async move {
+                                let dir = default_data_dir().map_err(|e| e.to_string())?;
+                                let db_path = dir.join("demo.sqlite");
+                                let mut cfg =
+                                    DataSourceConfig::new("Demo SQLite", DialectId::Sqlite);
+                                cfg.file_path = Some(db_path.to_string_lossy().into_owned());
+                                cfg.folder = Some("Samples".to_string());
+
+                                let session = mgr
+                                    .ensure_connected(&cfg, None)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                seed_demo_database(session.as_ref())
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                let _ = rudmes_storage::ensure_secure_file(&db_path);
+                                let driver =
+                                    mgr.driver(cfg.dialect).map_err(|e| e.to_string())?;
+                                let _ = orch
+                                    .introspect_all(&cfg, driver.as_ref(), session.as_ref())
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+
+                                if let Some(store) = ds_store {
+                                    store
+                                        .upsert(rudmes_storage::DataSourceScope::Global, &cfg)
+                                        .map_err(|e| e.to_string())?;
+                                }
+                                Ok(cfg)
+                            },
+                            move |res, cx| cx.update(|cx| done(res, cx)),
+                        );
+                    });
+                    hook
+                }),
+                execute_sql: Some(Arc::new(move |cfg, sql, params, mut done, cx| {
+                    let mgr = mgr_exec.clone();
+                    let raw_title = sql.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+                    let title = if raw_title.is_empty() {
+                        "Result".to_string()
+                    } else {
+                        raw_title
+                    };
+                    let sql_for_task = sql.clone();
+                    let title_for_task = title.clone();
+                    br_exec.spawn_stream_to_gpui(
+                        cx,
+                        16,
+                        move |_token, ui_tx| async move {
+                            let t0 = Instant::now();
+                            let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel(16);
+                            let mgr_stream = mgr.clone();
+                            let cfg_stream = cfg.clone();
+                            let sql_stream = sql_for_task.clone();
+                            let producer = tokio::spawn(async move {
+                                mgr_stream
+                                    .execute_stream(
+                                        &cfg_stream,
+                                        &sql_stream,
+                                        &params,
+                                        batch_tx,
+                                        None,
+                                    )
+                                    .await
+                            });
+
+                            let mut first_batch = true;
+                            let mut saw_done = false;
+                            let mut exec_ms = 0.0;
+                            let mut last_affected = None;
+                            while let Some(item) = batch_rx.recv().await {
+                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                if first_batch {
+                                    exec_ms = elapsed_ms;
+                                }
+                                let fetch_ms = (elapsed_ms - exec_ms).max(0.0);
+                                match item {
+                                    Ok(batch) => {
+                                        saw_done = batch.done;
+                                        if batch.affected_rows.is_some() {
+                                            last_affected = batch.affected_rows;
+                                        }
+                                        let outcome = QueryRunOutcome {
+                                            title: title_for_task.clone(),
+                                            sql: sql_for_task.clone(),
+                                            columns: batch
+                                                .columns
+                                                .into_iter()
+                                                .map(|c| c.name)
+                                                .collect(),
+                                            rows: batch
+                                                .rows
+                                                .into_iter()
+                                                .map(|row| {
+                                                    row.into_iter()
+                                                        .map(|v| v.to_display_string())
+                                                        .collect()
+                                                })
+                                                .collect(),
+                                            affected_rows: batch.affected_rows,
+                                            exec_ms,
+                                            fetch_ms,
+                                            error: None,
+                                            error_location: None,
+                                            is_append: !first_batch,
+                                            is_done: batch.done,
+                                        };
+                                        first_batch = false;
+                                        if ui_tx.send(outcome).await.is_err() {
+                                            producer.abort();
+                                            return;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = ui_tx
+                                            .send(QueryRunOutcome {
+                                                title: "Error".into(),
+                                                sql: sql_for_task.clone(),
+                                                columns: Vec::new(),
+                                                rows: Vec::new(),
+                                                affected_rows: None,
+                                                exec_ms: elapsed_ms,
+                                                fetch_ms: 0.0,
+                                                error: Some(err.message),
+                                                error_location: err.location,
+                                                is_append: false,
+                                                is_done: true,
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                }
+                            }
+
+                            match producer.await {
+                                Ok(Ok(())) if !saw_done => {
+                                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    if first_batch {
+                                        exec_ms = elapsed_ms;
+                                    }
+                                    let _ = ui_tx
+                                        .send(QueryRunOutcome {
+                                            title: title_for_task,
+                                            sql: sql_for_task,
+                                            columns: Vec::new(),
+                                            rows: Vec::new(),
+                                            affected_rows: last_affected,
+                                            exec_ms,
+                                            fetch_ms: (elapsed_ms - exec_ms).max(0.0),
+                                            error: None,
+                                            error_location: None,
+                                            is_append: !first_batch,
+                                            is_done: true,
+                                        })
+                                        .await;
+                                }
+                                Ok(Err(err)) => {
+                                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let _ = ui_tx
+                                        .send(QueryRunOutcome {
+                                            title: "Error".into(),
+                                            sql: sql_for_task,
+                                            columns: Vec::new(),
+                                            rows: Vec::new(),
+                                            affected_rows: None,
+                                            exec_ms: elapsed_ms,
+                                            fetch_ms: 0.0,
+                                            error: Some(err.message),
+                                            error_location: err.location,
+                                            is_append: false,
+                                            is_done: true,
+                                        })
+                                        .await;
+                                }
+                                Err(join_err) if !join_err.is_cancelled() => {
+                                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let _ = ui_tx
+                                        .send(QueryRunOutcome {
+                                            title: "Error".into(),
+                                            sql: sql_for_task,
+                                            columns: Vec::new(),
+                                            rows: Vec::new(),
+                                            affected_rows: None,
+                                            exec_ms: elapsed_ms,
+                                            fetch_ms: 0.0,
+                                            error: Some(format!("Query task failed: {join_err}")),
+                                            error_location: None,
+                                            is_append: false,
+                                            is_done: true,
+                                        })
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        },
+                        move |outcome, cx| {
+                            cx.update(|cx| done(outcome, cx));
+                        },
+                    );
+                })),
+                fetch_store: Some(Arc::new(move |cfg, sql, done, cx| {
+                    let mgr = mgr_fetch.clone();
+                    br_fetch.spawn_to_gpui(
+                        cx,
+                        move |_| async move {
+                            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+                            let mgr_s = mgr.clone();
+                            let cfg_s = cfg.clone();
+                            let sql_s = sql.clone();
+                            let producer = tokio::spawn(async move {
+                                mgr_s.execute_stream(&cfg_s, &sql_s, &[], tx, None).await
+                            });
+                            let mut store: Option<ChunkedColumnStore> = None;
+                            while let Some(item) = rx.recv().await {
+                                match item {
+                                    Ok(batch) => {
+                                        let st = store.get_or_insert_with(|| {
+                                            ChunkedColumnStore::new(batch.columns)
+                                        });
+                                        let _ = st.push_rows(&batch.rows);
+                                    }
+                                    Err(err) => return Err(err.message),
+                                }
+                            }
+                            match producer.await {
+                                Ok(Ok(())) => Ok(Arc::new(
+                                    store.unwrap_or_else(|| ChunkedColumnStore::new(Vec::new())),
+                                )),
+                                Ok(Err(err)) => Err(err.message),
+                                Err(e) => Err(format!("Stream task failed: {e}")),
+                            }
+                        },
+                        move |res, cx| cx.update(|cx| done(res, cx)),
+                    );
+                })),
+                explain_sql: Some(Arc::new(move |cfg, sql, analyze, done, cx| {
+                    let mgr = mgr_exp.clone();
+                    br_exp.spawn_to_gpui(
+                        cx,
+                        move |_| async move {
+                            mgr.explain_sql(&cfg, &sql, analyze)
+                                .await
+                                .map(explain_to_view)
+                                .map_err(|e| e.message)
+                        },
+                        move |res, cx| cx.update(|cx| done(res, cx)),
+                    );
+                })),
+                cancel_query: Some(Arc::new(move |ds_id, done, cx| {
+                    let mgr = mgr_cancel.clone();
+                    br_cancel.spawn_to_gpui(
+                        cx,
+                        move |_| async move { mgr.cancel_query(ds_id).await.map_err(|e| e.to_string()) },
+                        move |res, cx| cx.update(|cx| done(res, cx)),
+                    );
+                })),
+                begin_tx: Some(Arc::new(move |cfg, done, cx| {
+                    let mgr = mgr_btx.clone();
+                    br_btx.spawn_to_gpui(
+                        cx,
+                        move |_| async move { mgr.begin_transaction(&cfg).await.map_err(|e| e.to_string()) },
+                        move |res, cx| cx.update(|cx| done(res, cx)),
+                    );
+                })),
+                commit_tx: Some(Arc::new(move |ds_id, done, cx| {
+                    let mgr = mgr_ctx.clone();
+                    br_ctx.spawn_to_gpui(
+                        cx,
+                        move |_| async move { mgr.commit(ds_id).await.map_err(|e| e.to_string()) },
+                        move |res, cx| cx.update(|cx| done(res, cx)),
+                    );
+                })),
+                rollback_tx: Some(Arc::new(move |ds_id, done, cx| {
+                    let mgr = mgr_rtx.clone();
+                    br_rtx.spawn_to_gpui(
+                        cx,
+                        move |_| async move { mgr.rollback(ds_id).await.map_err(|e| e.to_string()) },
+                        move |res, cx| cx.update(|cx| done(res, cx)),
+                    );
+                })),
+                disconnect_ds: Some(Arc::new(move |ds_id, done, cx| {
+                    let mgr = mgr_disc.clone();
+                    br_disc.spawn_to_gpui(
+                        cx,
+                        move |_| async move {
+                            mgr.disconnect(ds_id).await;
+                            Ok(())
+                        },
+                        move |res, cx| cx.update(|cx| done(res, cx)),
+                    );
+                })),
+                reset_broken_ds: Arc::new(move |ds_id| {
+                    mgr_reset.acknowledge_broken_session(ds_id);
+                }),
+                datasource_store: ds_store_for_hooks,
+                catalog_store: cat_store_for_hooks.clone(),
+                history_store: hist_store_for_hooks,
+                ai_prompt: build_ai_prompt_hook(cat_store_for_hooks, bridge_for_hooks.clone()),
+            };
+
+            let shell = cx.new(|cx| WorkspaceShell::new(store_for_win, hooks, None, window, cx));
+
+            if !cli_files.is_empty() {
+                let files = cli_files.clone();
+                let weak_cli = shell.downgrade();
+                window.on_next_frame(move |window, cx| {
+                    let _ = weak_cli.update(cx, |s, cx| {
+                        for p in &files {
+                            s.open_cli_path(p, window, cx);
+                        }
+                    });
+                });
+            }
+
+            let weak_shell = shell.downgrade();
+            window.on_next_frame(move |_window, cx| {
+                let first_frame_ms = boot_start.elapsed().as_secs_f64() * 1000.0;
+                let rss_mb = memory::current_rss_mb().unwrap_or(0.0);
+                tracing::info!(
+                    first_frame_ms = format_args!("{first_frame_ms:.2}"),
+                    rss_mb = format_args!("{rss_mb:.2}"),
+                    "first frame rendered"
+                );
+                let _ = weak_shell.update(cx, |s, cx| {
+                    s.record_startup_ms(first_frame_ms, cx);
+                });
+
+                if let Some(delay_ms) = smoke_exit_ms {
+                    bridge_for_smoke.spawn_to_gpui(
+                        cx,
+                        move |_token| async move {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        },
+                        move |(), cx| {
+                            let final_rss_mb = memory::current_rss_mb().unwrap_or(0.0);
+                            tracing::info!(
+                                first_frame_ms = format_args!("{first_frame_ms:.2}"),
+                                idle_rss_mb = format_args!("{final_rss_mb:.2}"),
+                                "smoke exit telemetry"
+                            );
+                            cx.update(|cx| cx.quit());
+                        },
+                    );
+                }
+            });
+
+            cx.new(|cx| Root::new(shell, window, cx))
+        })
+        .detach();
+
+        cx.activate(true);
+    });
+
+    Ok(())
+}

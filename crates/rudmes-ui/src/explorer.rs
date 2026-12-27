@@ -1,0 +1,805 @@
+//! Virtualized Database Explorer Tree (`P1-15`) reading on-demand from `catalog.db`.
+
+use crate::actions::{NewConnection, SHORTCUT_NEW_CONNECTION, tooltip_with_shortcut};
+use crate::theme::{hex_to_hsla, tabular_nums};
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, UniformListScrollHandle, Window, div,
+    prelude::FluentBuilder as _, px, uniform_list,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::dock::{BasePanel, Panel, PanelEvent};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::theme::ActiveTheme as _;
+use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
+use regex::Regex;
+use rudmes_core::{DataSourceConfig, DataSourceId, EnvironmentTag, ObjectKind};
+use rudmes_storage::{CachedObject, CatalogStore, DataSourceScope};
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// Flattened visible row rendered by `uniform_list` (O(visible rows)).
+#[derive(Debug, Clone)]
+pub enum ExplorerRow {
+    Folder {
+        name: String,
+        depth: usize,
+        count: usize,
+        expanded: bool,
+    },
+    DataSource {
+        scope: DataSourceScope,
+        config: Box<DataSourceConfig>,
+        depth: usize,
+        expanded: bool,
+        object_count: u64,
+        connected: bool,
+    },
+    Schema {
+        ds_id: DataSourceId,
+        schema_name: String,
+        depth: usize,
+        expanded: bool,
+        hidden: bool,
+    },
+    Object {
+        object: CachedObject,
+        depth: usize,
+    },
+}
+
+pub type RefreshDsCb = Rc<dyn Fn(DataSourceConfig, &mut Window, &mut App)>;
+pub type EditDsCb = Rc<dyn Fn(DataSourceScope, DataSourceConfig, &mut Window, &mut App)>;
+pub type DeleteDsCb = Rc<dyn Fn(DataSourceId, &mut Window, &mut App)>;
+pub type ForgetSchemaCb = Rc<dyn Fn(DataSourceId, String, &mut Window, &mut App)>;
+pub type QuickDocCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
+pub type SelectObjectCb = Rc<dyn Fn(i64, &mut App)>;
+pub type JumpToDataCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
+pub type IsConnectedCb = Arc<dyn Fn(DataSourceId) -> bool + Send + Sync>;
+
+/// Callback bundle wired by [`crate::WorkspaceShell`] for Explorer actions.
+#[derive(Clone, Default)]
+pub struct ExplorerCallbacks {
+    pub on_refresh_ds: Option<RefreshDsCb>,
+    pub on_edit_ds: Option<EditDsCb>,
+    pub on_delete_ds: Option<DeleteDsCb>,
+    pub on_forget_schema: Option<ForgetSchemaCb>,
+    pub on_quick_doc: Option<QuickDocCb>,
+    pub on_jump_to_data: Option<JumpToDataCb>,
+    pub on_select_object: Option<SelectObjectCb>,
+    pub is_connected: Option<IsConnectedCb>,
+}
+
+impl std::fmt::Debug for ExplorerCallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExplorerCallbacks").finish_non_exhaustive()
+    }
+}
+
+/// Virtualized Database Explorer panel backed by disk-cached `CatalogStore`.
+pub struct ExplorerPanel {
+    focus_handle: FocusHandle,
+    catalog: Option<CatalogStore>,
+    data_sources: Vec<(DataSourceScope, DataSourceConfig)>,
+    expanded_folders: HashSet<String>,
+    expanded_ds: HashSet<DataSourceId>,
+    expanded_schemas: HashSet<(DataSourceId, String)>,
+    show_hidden_schemas: bool,
+    filter_input: Entity<InputState>,
+    filter_text: String,
+    rows: Vec<ExplorerRow>,
+    selected_object_id: Option<i64>,
+    scroll_handle: UniformListScrollHandle,
+    callbacks: ExplorerCallbacks,
+    _sub: Subscription,
+}
+
+impl std::fmt::Debug for ExplorerPanel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExplorerPanel")
+            .field("rows", &self.rows.len())
+            .field("data_sources", &self.data_sources.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExplorerPanel {
+    /// Creates a new virtualized Database Explorer panel.
+    pub fn new(
+        catalog: Option<CatalogStore>,
+        callbacks: ExplorerCallbacks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects…"));
+        let sub = cx.subscribe(&filter_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.filter_text = input.read(cx).value().to_string();
+                this.rebuild_rows();
+                cx.notify();
+            }
+        });
+
+        Self {
+            focus_handle: cx.focus_handle(),
+            catalog,
+            data_sources: Vec::new(),
+            expanded_folders: HashSet::new(),
+            expanded_ds: HashSet::new(),
+            expanded_schemas: HashSet::new(),
+            show_hidden_schemas: false,
+            filter_input,
+            filter_text: String::new(),
+            rows: Vec::new(),
+            selected_object_id: None,
+            scroll_handle: UniformListScrollHandle::new(),
+            callbacks,
+            _sub: sub,
+        }
+    }
+
+    /// Replaces the displayed data source list and refreshes visible rows from disk cache.
+    pub fn set_data_sources(
+        &mut self,
+        sources: Vec<(DataSourceScope, DataSourceConfig)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.data_sources = sources;
+        for (_, cfg) in &self.data_sources {
+            if let Some(folder) = &cfg.folder
+                && !folder.is_empty()
+            {
+                self.expanded_folders.insert(folder.clone());
+            }
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Expands a data source and reloads cached rows (used after refresh / Demo DB).
+    pub fn expand_and_reload(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
+        self.expanded_ds.insert(ds_id);
+        if let Some(catalog) = &self.catalog
+            && let Ok(schemas) = catalog.list_schemas(ds_id)
+        {
+            for s in schemas {
+                self.expanded_schemas.insert((ds_id, s.schema_name));
+            }
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Filters and focuses an object matching `name` from the active SQL editor (`P2-15`).
+    pub fn focus_object_by_name(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.filter_text = name.to_string();
+        let val = self.filter_text.clone();
+        self.filter_input
+            .update(cx, |s, cx| s.set_value(val, window, cx));
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Currently highlighted catalog object ID (for `Ctrl+J` Quick Doc).
+    #[must_use]
+    pub const fn selected_object_id(&self) -> Option<i64> {
+        self.selected_object_id
+    }
+
+    /// Reloads visible tree rows from `catalog.db` on demand.
+    pub fn rebuild_rows(&mut self) {
+        let mut out = Vec::new();
+        let regex = if self.filter_text.trim().is_empty() {
+            None
+        } else {
+            Regex::new(&format!("(?i){}", self.filter_text.trim()))
+                .or_else(|_| Regex::new(&format!("(?i){}", regex::escape(self.filter_text.trim()))))
+                .ok()
+        };
+
+        let mut folders: BTreeMap<Option<String>, Vec<(DataSourceScope, DataSourceConfig)>> =
+            BTreeMap::new();
+        for item in &self.data_sources {
+            let key = item.1.folder.clone().filter(|f| !f.trim().is_empty());
+            folders.entry(key).or_default().push(item.clone());
+        }
+
+        for (folder, mut items) in folders {
+            items.sort_by_key(|a| a.1.name.to_lowercase());
+            let base_depth = if let Some(ref fname) = folder {
+                let expanded = self.expanded_folders.contains(fname);
+                out.push(ExplorerRow::Folder {
+                    name: fname.clone(),
+                    depth: 0,
+                    count: items.len(),
+                    expanded,
+                });
+                if !expanded {
+                    continue;
+                }
+                1
+            } else {
+                0
+            };
+
+            for (scope, cfg) in items {
+                let ds_id = cfg.id;
+                let expanded = self.expanded_ds.contains(&ds_id) || regex.is_some();
+                let object_count = self
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.count_objects(ds_id).ok())
+                    .unwrap_or(0);
+                let connected = self
+                    .callbacks
+                    .is_connected
+                    .as_ref()
+                    .is_some_and(|f| f(ds_id));
+
+                out.push(ExplorerRow::DataSource {
+                    scope,
+                    config: Box::new(cfg),
+                    depth: base_depth,
+                    expanded,
+                    object_count,
+                    connected,
+                });
+
+                if !expanded {
+                    continue;
+                }
+                let Some(catalog) = &self.catalog else {
+                    continue;
+                };
+                let schemas = catalog.list_schemas(ds_id).unwrap_or_default();
+                for s in schemas {
+                    if s.hidden && !self.show_hidden_schemas {
+                        continue;
+                    }
+                    let schema_expanded = self
+                        .expanded_schemas
+                        .contains(&(ds_id, s.schema_name.clone()))
+                        || regex.is_some();
+
+                    let objs = if schema_expanded {
+                        catalog
+                            .list_objects(ds_id, Some(&s.schema_name), None, 2000)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|o| match &regex {
+                                Some(re) => re.is_match(&o.name),
+                                None => true,
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+
+                    if regex.is_some() && objs.is_empty() {
+                        continue;
+                    }
+
+                    out.push(ExplorerRow::Schema {
+                        ds_id,
+                        schema_name: s.schema_name.clone(),
+                        depth: base_depth + 1,
+                        expanded: schema_expanded,
+                        hidden: s.hidden,
+                    });
+
+                    if schema_expanded {
+                        for object in objs {
+                            out.push(ExplorerRow::Object {
+                                object,
+                                depth: base_depth + 2,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        self.rows = out;
+    }
+
+    fn toggle_folder(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.expanded_folders.remove(name) {
+            self.expanded_folders.insert(name.to_string());
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    fn toggle_ds(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
+        if !self.expanded_ds.remove(&ds_id) {
+            self.expanded_ds.insert(ds_id);
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    fn toggle_schema(&mut self, ds_id: DataSourceId, schema_name: &str, cx: &mut Context<Self>) {
+        let key = (ds_id, schema_name.to_string());
+        if !self.expanded_schemas.remove(&key) {
+            self.expanded_schemas.insert(key);
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    fn render_row(&self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let hover_bg = theme.muted;
+        let success = theme.success;
+        let mono = theme.mono_font_family.clone();
+
+        let Some(row) = self.rows.get(ix).cloned() else {
+            return div().h(px(26.0)).into_any_element();
+        };
+
+        match row {
+            ExplorerRow::Folder {
+                name,
+                depth,
+                count,
+                expanded,
+            } => {
+                let chevron = if expanded {
+                    "icons/chevron-down.svg"
+                } else {
+                    "icons/chevron-right.svg"
+                };
+                let name_click = name.clone();
+                h_flex()
+                    .id(SharedString::from(format!("exp-folder-{ix}")))
+                    .h(px(26.0))
+                    .w_full()
+                    .pl(px(8.0 + (depth as f32) * 14.0))
+                    .pr_2()
+                    .gap_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_folder(&name_click, cx);
+                    }))
+                    .child(Icon::empty().path(chevron).xsmall().text_color(muted))
+                    .child(
+                        Icon::empty()
+                            .path("icons/folder.svg")
+                            .xsmall()
+                            .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .ml_auto()
+                            .text_xs()
+                            .font_features(tabular_nums())
+                            .text_color(muted)
+                            .child(count.to_string()),
+                    )
+                    .into_any_element()
+            }
+            ExplorerRow::DataSource {
+                scope,
+                config,
+                depth,
+                expanded,
+                object_count,
+                connected,
+            } => {
+                let ds_id = config.id;
+                let chevron = if expanded {
+                    "icons/chevron-down.svg"
+                } else {
+                    "icons/chevron-right.svg"
+                };
+                let badge_fg = hex_to_hsla(if is_dark {
+                    config.env_tag.dark_fg_hex()
+                } else {
+                    config.env_tag.light_fg_hex()
+                });
+                let badge_bg = hex_to_hsla(if is_dark {
+                    config.env_tag.dark_bg_hex()
+                } else {
+                    config.env_tag.light_bg_hex()
+                });
+                let show_badge = !matches!(config.env_tag, EnvironmentTag::Local);
+                let cfg_refresh = (*config).clone();
+                let cfg_edit = (*config).clone();
+                let on_refresh = self.callbacks.on_refresh_ds.clone();
+                let on_edit = self.callbacks.on_edit_ds.clone();
+                let on_delete = self.callbacks.on_delete_ds.clone();
+
+                h_flex()
+                    .id(SharedString::from(format!("exp-ds-{ix}")))
+                    .h(px(26.0))
+                    .w_full()
+                    .pl(px(8.0 + (depth as f32) * 14.0))
+                    .pr_1p5()
+                    .gap_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_ds(ds_id, cx);
+                    }))
+                    .child(Icon::empty().path(chevron).xsmall().text_color(muted))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if connected { success } else { muted }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .truncate()
+                            .child(config.name.clone()),
+                    )
+                    .when(show_badge, |this| {
+                        this.child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(badge_bg)
+                                .text_color(badge_fg)
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(config.env_tag.label().to_string()),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .ml_auto()
+                            .items_center()
+                            .gap_0p5()
+                            .when(object_count > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .font_features(tabular_nums())
+                                        .text_color(muted)
+                                        .mr_0p5()
+                                        .child(object_count.to_string()),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("exp-ref-{ix}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                                    .tooltip("Introspect / Refresh catalog")
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &on_refresh {
+                                            cb(cfg_refresh.clone(), window, cx);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("exp-edit-{ix}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::empty().path("icons/settings.svg"))
+                                    .tooltip("Edit Data Source settings")
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &on_edit {
+                                            cb(scope, cfg_edit.clone(), window, cx);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("exp-del-{ix}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::empty().path("icons/delete.svg"))
+                                    .tooltip("Remove Data Source")
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &on_delete {
+                                            cb(ds_id, window, cx);
+                                        }
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ExplorerRow::Schema {
+                ds_id,
+                schema_name,
+                depth,
+                expanded,
+                hidden,
+            } => {
+                let chevron = if expanded {
+                    "icons/chevron-down.svg"
+                } else {
+                    "icons/chevron-right.svg"
+                };
+                let sc = schema_name.clone();
+                let sc_forget = schema_name.clone();
+                let on_forget = self.callbacks.on_forget_schema.clone();
+                h_flex()
+                    .id(SharedString::from(format!("exp-schema-{ix}")))
+                    .h(px(26.0))
+                    .w_full()
+                    .pl(px(8.0 + (depth as f32) * 14.0))
+                    .pr_1p5()
+                    .gap_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_schema(ds_id, &sc, cx);
+                    }))
+                    .child(Icon::empty().path(chevron).xsmall().text_color(muted))
+                    .child(
+                        Icon::empty()
+                            .path("icons/layout-dashboard.svg")
+                            .xsmall()
+                            .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono)
+                            .text_color(if hidden { muted } else { fg })
+                            .child(schema_name),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("exp-forget-{ix}")))
+                            .ghost()
+                            .xsmall()
+                            .ml_auto()
+                            .icon(Icon::empty().path("icons/eye-off.svg"))
+                            .tooltip("Forget cached schema")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(cb) = &on_forget {
+                                    cb(ds_id, sc_forget.clone(), window, cx);
+                                }
+                            }),
+                    )
+                    .into_any_element()
+            }
+            ExplorerRow::Object { object, depth } => {
+                let icon_path = match object.kind {
+                    ObjectKind::View | ObjectKind::MaterializedView => "icons/eye.svg",
+                    ObjectKind::Trigger => "icons/info.svg",
+                    ObjectKind::Function | ObjectKind::Procedure => "icons/file-text.svg",
+                    _ => "icons/gallery-vertical-end.svg",
+                };
+                let oid = object.id;
+                let is_data_obj = matches!(
+                    object.kind,
+                    ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView
+                );
+                let selected = self.selected_object_id == Some(oid);
+                let on_doc = self.callbacks.on_quick_doc.clone();
+                let on_data = self.callbacks.on_jump_to_data.clone();
+                let on_select = self.callbacks.on_select_object.clone();
+
+                h_flex()
+                    .id(SharedString::from(format!("exp-obj-{ix}")))
+                    .h(px(26.0))
+                    .w_full()
+                    .pl(px(8.0 + (depth as f32) * 14.0))
+                    .pr_1p5()
+                    .gap_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(selected, |s| s.bg(hover_bg))
+                    .hover(|s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_object_id = Some(oid);
+                        if let Some(cb) = &on_select {
+                            cb(oid, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(Icon::empty().path(icon_path).xsmall().text_color(muted))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono)
+                            .text_color(fg)
+                            .truncate()
+                            .child(object.name),
+                    )
+                    .child(
+                        h_flex()
+                            .ml_auto()
+                            .flex_shrink_0()
+                            .gap_0p5()
+                            .when(is_data_obj, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("exp-data-{ix}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::empty().path("icons/play.svg"))
+                                        .tooltip("Open Data Grid")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(cb) = &on_data {
+                                                cb(oid, window, cx);
+                                            }
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("exp-doc-{ix}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::empty().path("icons/info.svg"))
+                                    .tooltip("Quick Documentation (⌃J)")
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &on_doc {
+                                            cb(oid, window, cx);
+                                        }
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for ExplorerPanel {}
+
+impl Focusable for ExplorerPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BasePanel for ExplorerPanel {
+    fn panel_name(&self) -> &'static str {
+        "explorer"
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for ExplorerPanel {
+    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        SharedString::from("Database")
+    }
+
+    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
+        Some(SharedString::from("Database"))
+    }
+
+    fn inner_padding(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Render for ExplorerPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.sidebar;
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let fg = theme.foreground;
+
+        if self.data_sources.is_empty() {
+            return v_flex()
+                .size_full()
+                .bg(bg)
+                .items_center()
+                .justify_center()
+                .px_5()
+                .gap_2()
+                .child(
+                    Icon::empty()
+                        .path("icons/hard-drive.svg")
+                        .small()
+                        .text_color(muted),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child("No data sources yet"),
+                )
+                .child(
+                    div().text_xs().text_center().text_color(muted).child(
+                        "Add PostgreSQL, MySQL, or SQLite. Connections stay lazy until needed.",
+                    ),
+                )
+                .child(
+                    Button::new("exp-empty-new-conn")
+                        .primary()
+                        .xsmall()
+                        .mt_1()
+                        .icon(Icon::empty().path("icons/plus.svg"))
+                        .label("New Connection")
+                        .tooltip(tooltip_with_shortcut(
+                            "New Connection",
+                            SHORTCUT_NEW_CONNECTION,
+                        ))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(NewConnection), cx);
+                        }),
+                )
+                .into_any_element();
+        }
+
+        let row_count = self.rows.len();
+
+        v_flex()
+            .size_full()
+            .bg(bg)
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1p5()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.filter_input).xsmall()),
+                    )
+                    .child(
+                        Button::new("exp-tb-add")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::empty().path("icons/plus.svg"))
+                            .tooltip(tooltip_with_shortcut(
+                                "New Connection",
+                                SHORTCUT_NEW_CONNECTION,
+                            ))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(NewConnection), cx);
+                            }),
+                    ),
+            )
+            .child(
+                div().flex_1().min_h_0().w_full().child(
+                    uniform_list(
+                        "rudmes-explorer-tree",
+                        row_count,
+                        cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                            range
+                                .map(|ix| this.render_row(ix, window, cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&self.scroll_handle)
+                    .size_full(),
+                ),
+            )
+            .into_any_element()
+    }
+}
