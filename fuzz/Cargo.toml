@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "rudmes-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rudmes-sql = { path = "../crates/rudmes-sql" }
+rudmes-driver = { path = "../crates/rudmes-driver" }
+rudmes-diagram = { path = "../crates/rudmes-diagram" }
+rudmes-io = { path = "../crates/rudmes-io" }
+rudmes-core = { path = "../crates/rudmes-core" }
+tempfile = "3"
+
+[[bin]]
+name = "fuzz_sql_splitter"
+path = "fuzz_targets/sql_splitter.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_url_parser"
+path = "fuzz_targets/url_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_wkt_parser"
+path = "fuzz_targets/wkt_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_csv_importer"
+path = "fuzz_targets/csv_importer.rs"
+doc = false
