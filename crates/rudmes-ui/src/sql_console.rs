@@ -8,25 +8,179 @@ use crate::actions::{
     SHORTCUT_CANCEL, SHORTCUT_COMMIT, SHORTCUT_EXECUTE, ToggleBookmark, ToggleTxMode,
     tooltip_with_shortcut,
 };
+use crate::settings_dialog::AiSettingsConfig;
 use crate::theme::{brutal_ink, brutal_shadow, hex_to_hsla, tabular_nums};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement, Render, SharedString, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
-use gpui_component::input::{Editor, EditorState, InputEvent, Position};
+use gpui_component::input::{CompletionProvider, Editor, EditorState, InputEvent, Position, Rope};
 use gpui_component::theme::ActiveTheme as _;
 use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
+use lsp_types::{
+    CompletionContext, CompletionItem as LspCompletionItem, CompletionItemKind, CompletionResponse,
+    InlineCompletionContext, InlineCompletionItem, InlineCompletionResponse,
+};
+use parking_lot::RwLock;
 use rudmes_core::{DataSourceConfig, DataSourceId, DialectId};
-use rudmes_storage::StateStore;
+use rudmes_sql::CompletionKind;
+use rudmes_storage::{CatalogStore, StateStore};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Payload sent to the live inline ghost-text provider (Copilot LSP or BYOK FIM).
+#[derive(Debug, Clone)]
+pub struct InlineCompletionRequest {
+    pub tab_id: String,
+    pub data_source_id: DataSourceId,
+    pub sql: String,
+    pub cursor_offset: usize,
+    pub line: u32,
+    pub character: u32,
+}
+
+/// Async hook bridging `EditorState`'s native inline ghost-text to Copilot LSP / BYOK FIM.
+pub type InlineCompletionHook = Arc<
+    dyn Fn(InlineCompletionRequest, &mut App) -> Task<anyhow::Result<Option<String>>> + Send + Sync,
+>;
+
+/// Native `gpui-component` LSP completion + inline ghost-text provider wired into
+/// each SQL Console's `EditorState`.
+struct SqlCompletionProvider {
+    tab_id: String,
+    data_source: Arc<RwLock<Option<DataSourceConfig>>>,
+    catalog: Option<CatalogStore>,
+    ai_settings: Arc<RwLock<AiSettingsConfig>>,
+    inline_hook: Option<InlineCompletionHook>,
+}
+
+fn offset_to_line_char(sql: &str, byte_offset: usize) -> (u32, u32) {
+    let mut clamped = byte_offset.min(sql.len());
+    while clamped > 0 && !sql.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &sql[..clamped];
+    let line = prefix.as_bytes().iter().filter(|&&b| b == b'\n').count() as u32;
+    let col = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(0, |s| s.chars().count() as u32);
+    (line, col)
+}
+
+impl CompletionProvider for SqlCompletionProvider {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _trigger: CompletionContext,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<anyhow::Result<CompletionResponse>> {
+        let sql = text.to_string();
+        let ds_guard = self.data_source.read().clone();
+        let dialect = ds_guard
+            .as_ref()
+            .map_or(DialectId::GenericSql, |d| d.dialect);
+        let ds_id = ds_guard.as_ref().map(|d| d.id);
+        let items = rudmes_sql::complete_sql(&sql, offset, dialect, self.catalog.as_ref(), ds_id);
+        let lsp_items: Vec<LspCompletionItem> = items
+            .into_iter()
+            .take(40)
+            .map(|item| {
+                let kind = match item.kind {
+                    CompletionKind::Column => CompletionItemKind::FIELD,
+                    CompletionKind::Table => CompletionItemKind::CLASS,
+                    CompletionKind::View => CompletionItemKind::INTERFACE,
+                    CompletionKind::Schema => CompletionItemKind::MODULE,
+                    CompletionKind::Function => CompletionItemKind::FUNCTION,
+                    CompletionKind::JoinCondition | CompletionKind::Template => {
+                        CompletionItemKind::SNIPPET
+                    }
+                    CompletionKind::Keyword => CompletionItemKind::KEYWORD,
+                };
+                let sort_rank = 1000u32.saturating_sub(item.score);
+                LspCompletionItem {
+                    label: item.label.clone(),
+                    kind: Some(kind),
+                    detail: Some(item.detail),
+                    insert_text: Some(item.insert_text),
+                    sort_text: Some(format!("{sort_rank:04}_{}", item.label)),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Task::ready(Ok(CompletionResponse::Array(lsp_items)))
+    }
+
+    fn inline_completion(
+        &self,
+        rope: &Rope,
+        offset: usize,
+        _trigger: InlineCompletionContext,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<InlineCompletionResponse>> {
+        let ai_cfg = self.ai_settings.read().clone();
+        if !ai_cfg.enabled || !ai_cfg.inline_ghost_text {
+            return Task::ready(Ok(InlineCompletionResponse::Array(Vec::new())));
+        }
+        let Some(hook) = self.inline_hook.clone() else {
+            return Task::ready(Ok(InlineCompletionResponse::Array(Vec::new())));
+        };
+        let sql = rope.to_string();
+        if sql.trim().len() < 4 {
+            return Task::ready(Ok(InlineCompletionResponse::Array(Vec::new())));
+        }
+        let (line, character) = offset_to_line_char(&sql, offset);
+        let data_source_id = self
+            .data_source
+            .read()
+            .as_ref()
+            .map(|d| d.id)
+            .unwrap_or_default();
+        let req = InlineCompletionRequest {
+            tab_id: self.tab_id.clone(),
+            data_source_id,
+            sql,
+            cursor_offset: offset,
+            line,
+            character,
+        };
+        let task = hook(req, cx);
+        cx.spawn(async move |_| match task.await {
+            Ok(Some(text)) if !text.trim().is_empty() => Ok(InlineCompletionResponse::Array(vec![
+                InlineCompletionItem {
+                    insert_text: text,
+                    filter_text: None,
+                    range: None,
+                    command: None,
+                    insert_text_format: None,
+                },
+            ])),
+            _ => Ok(InlineCompletionResponse::Array(Vec::new())),
+        })
+    }
+
+    fn inline_completion_debounce(&self) -> Duration {
+        Duration::from_millis(250)
+    }
+
+    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
+        new_text == "."
+            || (new_text.len() == 1
+                && new_text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    }
+}
 
 /// Callback invoked when the user runs SQL from a console tab.
 pub type RunSqlCb =
@@ -71,6 +225,7 @@ pub struct SqlConsolePanel {
     title: SharedString,
     editor: Entity<EditorState>,
     data_source: Option<DataSourceConfig>,
+    ds_shared: Arc<RwLock<Option<DataSourceConfig>>>,
     active_schema: Option<String>,
     file_path: Option<String>,
     auto_commit: bool,
@@ -81,7 +236,6 @@ pub struct SqlConsolePanel {
     ghost: crate::ai_overlay::GhostTextState,
     state_store: Option<StateStore>,
     save_gen: Arc<AtomicU64>,
-    ghost_gen: Arc<AtomicU64>,
     callbacks: ConsoleCallbacks,
     _sub: Subscription,
 }
@@ -98,7 +252,8 @@ impl std::fmt::Debug for SqlConsolePanel {
 }
 
 impl SqlConsolePanel {
-    /// Creates a new SQL console tab with optional initial text and bound data source.
+    /// Creates a new SQL console tab with optional initial text, bound data source,
+    /// and native caret-anchored schema autocomplete + inline ghost-text provider.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         tab_id: String,
@@ -107,26 +262,36 @@ impl SqlConsolePanel {
         data_source: Option<DataSourceConfig>,
         file_path: Option<String>,
         state_store: Option<StateStore>,
+        catalog_store: Option<CatalogStore>,
+        ai_settings: Arc<RwLock<AiSettingsConfig>>,
+        inline_completion: Option<InlineCompletionHook>,
         callbacks: ConsoleCallbacks,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let ds_shared = Arc::new(RwLock::new(data_source.clone()));
+        let provider = Rc::new(SqlCompletionProvider {
+            tab_id: tab_id.clone(),
+            data_source: ds_shared.clone(),
+            catalog: catalog_store,
+            ai_settings,
+            inline_hook: inline_completion,
+        });
         let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut st = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
                 .searchable(true)
-                .default_value(initial_sql)
+                .default_value(initial_sql);
+            st.lsp_mut().completion_provider = Some(provider);
+            st
         });
 
         let save_gen = Arc::new(AtomicU64::new(0));
-        let ghost_gen = Arc::new(AtomicU64::new(0));
         let sub = cx.subscribe(&editor, |this, ed, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let text = ed.read(cx).value().to_string();
-                let cursor = ed.read(cx).cursor();
                 this.schedule_draft_save(text.clone(), cx);
-                this.schedule_ghost_request(text.clone(), cursor, cx);
                 if let Some(cb) = &this.callbacks.on_analyze {
                     cb(this.tab_id.clone(), text, this.data_source.clone(), cx);
                 }
@@ -147,6 +312,7 @@ impl SqlConsolePanel {
             title: SharedString::from(title),
             editor,
             data_source,
+            ds_shared,
             active_schema,
             file_path,
             auto_commit,
@@ -157,7 +323,6 @@ impl SqlConsolePanel {
             ghost: crate::ai_overlay::GhostTextState::default(),
             state_store,
             save_gen,
-            ghost_gen,
             callbacks,
             _sub: sub,
         }
@@ -221,6 +386,7 @@ impl SqlConsolePanel {
             }
             _ => "public".to_string(),
         });
+        *self.ds_shared.write() = ds.clone();
         self.data_source = ds;
         cx.notify();
     }
@@ -267,15 +433,14 @@ impl SqlConsolePanel {
         cx.notify();
     }
 
-    /// Appends or inserts a snippet into the active SQL console.
+    /// Inserts a snippet at the active caret position (preserving Undo/Redo).
     pub fn append_snippet(&mut self, snippet: String, window: &mut Window, cx: &mut Context<Self>) {
-        let cur = self.editor.read(cx).value().to_string();
-        let next = if cur.is_empty() || cur.ends_with('\n') || cur.ends_with(' ') {
-            format!("{cur}{snippet}")
-        } else {
-            format!("{cur} {snippet}")
-        };
-        self.set_sql_text(next, window, cx);
+        self.editor.update(cx, |ed, cx| {
+            ed.insert(snippet, window, cx);
+        });
+        let full = self.editor.read(cx).value().to_string();
+        self.schedule_draft_save(full, cx);
+        cx.notify();
     }
 
     /// Moves the caret to a 1-indexed `(line, column)` and optionally attaches a diagnostic underline.
@@ -369,30 +534,6 @@ impl SqlConsolePanel {
             if let Err(err) = store.save_draft(&tab_id, &title, &content, ds_id.as_deref()) {
                 tracing::warn!(error = %err, "draft auto-save failed");
             }
-        })
-        .detach();
-    }
-
-    fn schedule_ghost_request(&mut self, text: String, cursor: usize, cx: &mut Context<Self>) {
-        let Some(cb) = self.callbacks.on_ghost_request.clone() else {
-            return;
-        };
-        let generation = self.ghost_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let gen_check = self.ghost_gen.clone();
-        let tab_id = self.tab_id.clone();
-        let ds = self.data_source.clone();
-
-        cx.spawn(async move |_, cx| {
-            // 250 ms debounce avoids spamming AI/LSP while typing (`P4-16`).
-            cx.background_executor()
-                .timer(Duration::from_millis(250))
-                .await;
-            if gen_check.load(Ordering::Relaxed) != generation {
-                return;
-            }
-            cx.update(|cx| {
-                cb(tab_id, text, cursor, ds, cx);
-            });
         })
         .detach();
     }
@@ -664,20 +805,9 @@ impl Render for SqlConsolePanel {
                             .ghost()
                             .xsmall()
                             .label("Complete")
-                            .tooltip("Schema-aware autocomplete & smart FK JOIN ON")
+                            .tooltip("Schema-aware caret autocomplete & smart FK JOIN ON (⌃Space)")
                             .on_click(cx.listener(|this, _, w, cx| {
-                                if let Some(cb) = this.callbacks.on_complete.clone() {
-                                    let full = this.editor.read(cx).value().to_string();
-                                    let off = this.cursor_offset(cx);
-                                    cb(
-                                        this.tab_id.clone(),
-                                        full,
-                                        off,
-                                        this.data_source.clone(),
-                                        w,
-                                        cx,
-                                    );
-                                }
+                                this.editor.update(cx, |ed, cx| ed.show_completions(w, cx));
                             })),
                     )
                     .child(

@@ -47,12 +47,14 @@ pub use panels::{ExplainViewNode, ServiceRow};
 pub use results_panel::ResultTab;
 pub use safety_dialogs::{QuitChoice, TofuChoice, open_ssh_tofu_dialog};
 pub use settings_dialog::{
-    AiBackendKind, AiSettingsConfig, AiSettingsSaveRequest, SettingsTab, open_settings_dialog,
+    AiBackendKind, AiSettingsConfig, AiSettingsSaveRequest, CopilotAuthCallbacks,
+    CopilotAuthUiState, CopilotDeviceCodeInfo, SettingsTab, open_settings_dialog,
 };
 pub use shell::{
     AiPromptHook, QueryRunOutcome, RefreshResult, SaveAiSettingsHook, ShellHooks,
     TelemetrySnapshot, WorkspaceShell,
 };
+pub use sql_console::{InlineCompletionHook, InlineCompletionRequest};
 pub use sync::identifier_at_offset;
 pub use theme::{
     PaletteColors, RudmesPalette, ThemePreset, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, apply_rudmes_theme,

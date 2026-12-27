@@ -9,7 +9,11 @@ pub mod copilot;
 pub mod privacy;
 
 pub use byok::{
-    AiProvider, ByokConfig, SqlPromptMode, build_sql_prompt, complete_byok, extract_completion_text,
+    AiProvider, ByokConfig, SqlPromptMode, build_fim_sql_prompt, build_sql_prompt, complete_byok,
+    extract_completion_text, strip_code_fences,
 };
-pub use copilot::{CopilotConfig, CopilotManager, CopilotState, DeviceFlowPrompt};
+pub use copilot::{
+    CopilotAuthStatus, CopilotConfig, CopilotManager, CopilotState, DeviceFlowPrompt,
+    SignInInitiateOutcome, strip_line_prefix_overlap,
+};
 pub use privacy::{build_schema_context_ddl, sanitize_prompt_text};

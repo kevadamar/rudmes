@@ -25,12 +25,13 @@ use rudmes_introspect::IntrospectionOrchestrator;
 use rudmes_ssh::{HostKeyChallenge, HostKeyDecision};
 use rudmes_storage::{CatalogStore, DataSourceStore, HistoryStore, StateStore, default_data_dir};
 use rudmes_ui::{
-    AiBackendKind, AiInlinePrompt, AiSettingsConfig, ConnectionTestResult, ExplainViewNode,
-    GotoDatabaseObject, NewConnection, NewSqlConsole, OpenCommandPalette, OpenFile, OpenHistory,
-    OpenNotebook, OpenSettings, QueryRunOutcome, QuickDoc, QuitApp, QuitChoice, ReclaimMemory,
-    RefreshCatalog, RefreshResult, ScrollFromEditor, ServiceRow, ShellHooks, TofuChoice,
-    ToggleBottomDock, ToggleLeftDock, ToggleRightDock, ToggleTheme, WorkspaceShell, ZoomIn,
-    ZoomOut, ZoomReset, apply_rudmes_theme, default_key_bindings, open_ssh_tofu_dialog,
+    AiBackendKind, AiInlinePrompt, AiSettingsConfig, ConnectionTestResult, CopilotAuthCallbacks,
+    CopilotDeviceCodeInfo, ExplainViewNode, GotoDatabaseObject, InlineCompletionHook,
+    NewConnection, NewSqlConsole, OpenCommandPalette, OpenFile, OpenHistory, OpenNotebook,
+    OpenSettings, QueryRunOutcome, QuickDoc, QuitApp, QuitChoice, ReclaimMemory, RefreshCatalog,
+    RefreshResult, ScrollFromEditor, ServiceRow, ShellHooks, TofuChoice, ToggleBottomDock,
+    ToggleLeftDock, ToggleRightDock, ToggleTheme, WorkspaceShell, ZoomIn, ZoomOut, ZoomReset,
+    apply_rudmes_theme, default_key_bindings, open_ssh_tofu_dialog,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -139,10 +140,55 @@ fn extract_result_tab_title(sql: &str) -> String {
     }
 }
 
+#[cfg(feature = "ai")]
+fn resolve_live_ai_settings(state_store: Option<&StateStore>) -> AiSettingsConfig {
+    let mut saved = state_store
+        .and_then(|s| {
+            s.get_setting::<AiSettingsConfig>("ai_settings")
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default();
+    if let Ok(v) = std::env::var("RUDMES_AI_ENABLED") {
+        saved.enabled = v == "1" || v.eq_ignore_ascii_case("true");
+    }
+    if let Ok(p) = std::env::var("RUDMES_AI_PROVIDER") {
+        saved.backend = match p.to_ascii_lowercase().as_str() {
+            "openai" => AiBackendKind::OpenAi,
+            "anthropic" => AiBackendKind::Anthropic,
+            "gemini" => AiBackendKind::Gemini,
+            "copilot" => AiBackendKind::CopilotLsp,
+            _ => AiBackendKind::Ollama,
+        };
+    }
+    if let Ok(url) = std::env::var("RUDMES_AI_ENDPOINT")
+        && !url.trim().is_empty()
+    {
+        saved.endpoint_url = url;
+    }
+    if let Ok(model) = std::env::var("RUDMES_AI_MODEL")
+        && !model.trim().is_empty()
+    {
+        saved.model = model;
+    }
+    saved
+}
+
+#[cfg(feature = "ai")]
+fn to_copilot_config(saved: &AiSettingsConfig) -> rudmes_ai::CopilotConfig {
+    rudmes_ai::CopilotConfig {
+        enabled: saved.enabled && saved.backend == AiBackendKind::CopilotLsp,
+        binary_path: saved.copilot_binary.clone(),
+        idle_timeout_secs: saved.copilot_idle_mins.saturating_mul(60),
+        secret_key_id: Some(AI_KEYCHAIN_SECRET_ID.to_string()),
+    }
+}
+
 fn build_ai_prompt_hook(
     _catalog: Option<CatalogStore>,
     _state_store: Option<StateStore>,
     _secrets: Arc<dyn SecretStore>,
+    #[cfg(feature = "ai")] copilot: Arc<rudmes_ai::CopilotManager>,
     _bridge: TokioBridge,
 ) -> Option<rudmes_ui::AiPromptHook> {
     #[cfg(feature = "ai")]
@@ -151,40 +197,11 @@ fn build_ai_prompt_hook(
             let catalog = _catalog.clone();
             let state_store = _state_store.clone();
             let secrets = _secrets.clone();
+            let copilot = copilot.clone();
             _bridge.spawn_to_gpui(
                 cx,
                 move |_| async move {
-                    let mut saved = state_store
-                        .as_ref()
-                        .and_then(|s| {
-                            s.get_setting::<AiSettingsConfig>("ai_settings")
-                                .ok()
-                                .flatten()
-                        })
-                        .unwrap_or_default();
-                    // Allow explicit env overrides for headless / CLI testing.
-                    if let Ok(v) = std::env::var("RUDMES_AI_ENABLED") {
-                        saved.enabled = v == "1" || v.eq_ignore_ascii_case("true");
-                    }
-                    if let Ok(p) = std::env::var("RUDMES_AI_PROVIDER") {
-                        saved.backend = match p.to_ascii_lowercase().as_str() {
-                            "openai" => AiBackendKind::OpenAi,
-                            "anthropic" => AiBackendKind::Anthropic,
-                            "gemini" => AiBackendKind::Gemini,
-                            "copilot" => AiBackendKind::CopilotLsp,
-                            _ => AiBackendKind::Ollama,
-                        };
-                    }
-                    if let Ok(url) = std::env::var("RUDMES_AI_ENDPOINT")
-                        && !url.trim().is_empty()
-                    {
-                        saved.endpoint_url = url;
-                    }
-                    if let Ok(model) = std::env::var("RUDMES_AI_MODEL")
-                        && !model.trim().is_empty()
-                    {
-                        saved.model = model;
-                    }
+                    let saved = resolve_live_ai_settings(state_store.as_ref());
                     if !saved.enabled {
                         return Err(
                             "AI assistant is disabled — enable it in Settings → AI & Copilot (⌘,)."
@@ -211,17 +228,20 @@ fn build_ai_prompt_hook(
                     let full_prompt = rudmes_ai::build_sql_prompt(sql_mode, &ddl, &prompt);
 
                     if saved.backend == AiBackendKind::CopilotLsp {
-                        let copilot = rudmes_ai::CopilotManager::new(rudmes_ai::CopilotConfig {
-                            enabled: true,
-                            binary_path: saved.copilot_binary.clone(),
-                            idle_timeout_secs: saved.copilot_idle_mins.saturating_mul(60),
-                            secret_key_id: Some(AI_KEYCHAIN_SECRET_ID.to_string()),
-                        });
-                        let res =
-                            copilot.request_inline_completion("file:///rudmes_console.sql", 0, 0);
-                        copilot.shutdown();
+                        let prompt_doc = format!("-- {prompt}\n");
+                        let line = prompt_doc.lines().count().saturating_sub(1) as u32;
+                        let res = tokio::task::spawn_blocking(move || {
+                            copilot.request_inline_completion_for_text(
+                                "file:///rudmes_prompt.sql",
+                                &prompt_doc,
+                                line,
+                                0,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("Copilot task failed: {e}"))?;
                         let text = res.map_err(|e| e.to_string())?.ok_or_else(|| {
-                            "Copilot LSP returned no inline completion items".to_string()
+                            "Copilot LSP returned no completion — check Sign-In status in Settings → AI & Copilot.".to_string()
                         })?;
                         return Ok(text);
                     }
@@ -245,6 +265,7 @@ fn build_ai_prompt_hook(
                     let api_key = secrets.get_secret(AI_KEYCHAIN_SECRET_ID).ok().flatten();
                     rudmes_ai::complete_byok(&cfg, api_key.as_ref(), &full_prompt)
                         .await
+                        .map(|s| rudmes_ai::strip_code_fences(&s))
                         .map_err(|e| e.to_string())
                 },
                 move |res, cx| {
@@ -256,6 +277,334 @@ fn build_ai_prompt_hook(
     #[cfg(not(feature = "ai"))]
     {
         None
+    }
+}
+
+fn build_inline_completion_hook(
+    _catalog: Option<CatalogStore>,
+    _state_store: Option<StateStore>,
+    _secrets: Arc<dyn SecretStore>,
+    #[cfg(feature = "ai")] copilot: Arc<rudmes_ai::CopilotManager>,
+    _bridge: TokioBridge,
+) -> Option<InlineCompletionHook> {
+    #[cfg(feature = "ai")]
+    {
+        Some(Arc::new(move |req, cx| {
+            let catalog = _catalog.clone();
+            let state_store = _state_store.clone();
+            let secrets = _secrets.clone();
+            let copilot = copilot.clone();
+            let task = _bridge.spawn_gpui_task(cx, move |_token| async move {
+                let saved = resolve_live_ai_settings(state_store.as_ref());
+                if !saved.enabled || !saved.inline_ghost_text {
+                    return Ok(None);
+                }
+
+                if saved.backend == AiBackendKind::CopilotLsp {
+                    let uri = format!("file:///rudmes/{}.sql", req.tab_id);
+                    let sql = req.sql;
+                    let line = req.line;
+                    let character = req.character;
+                    let res = tokio::task::spawn_blocking(move || {
+                        copilot.request_inline_completion_for_text(&uri, &sql, line, character)
+                    })
+                    .await;
+                    return match res {
+                        Ok(Ok(opt)) => Ok(opt),
+                        Ok(Err(err)) => {
+                            tracing::debug!(error = %err, "copilot inline completion skipped");
+                            Ok(None)
+                        }
+                        Err(_) => Ok(None),
+                    };
+                }
+
+                let ddl = catalog
+                    .as_ref()
+                    .and_then(|cat| {
+                        let objs = cat.list_objects(req.data_source_id, None, None, 20).ok()?;
+                        let names: Vec<String> = objs.into_iter().map(|o| o.name).collect();
+                        Some(rudmes_ai::build_schema_context_ddl(
+                            cat,
+                            req.data_source_id,
+                            &names,
+                            3000,
+                        ))
+                    })
+                    .unwrap_or_default();
+
+                let mut split = req.cursor_offset.min(req.sql.len());
+                while split > 0 && !req.sql.is_char_boundary(split) {
+                    split -= 1;
+                }
+                let prefix = &req.sql[..split];
+                let suffix = &req.sql[split..];
+                let fim_prompt = rudmes_ai::build_fim_sql_prompt(&ddl, prefix, suffix);
+
+                let provider = match saved.backend {
+                    AiBackendKind::OpenAi => rudmes_ai::AiProvider::OpenAi,
+                    AiBackendKind::Anthropic => rudmes_ai::AiProvider::Anthropic,
+                    AiBackendKind::Gemini => rudmes_ai::AiProvider::Gemini,
+                    AiBackendKind::Ollama | AiBackendKind::CopilotLsp => {
+                        rudmes_ai::AiProvider::Ollama
+                    }
+                };
+                let cfg = rudmes_ai::ByokConfig {
+                    enabled: true,
+                    provider,
+                    endpoint_url: saved.endpoint_url,
+                    model: saved.model,
+                    secret_key_id: Some(AI_KEYCHAIN_SECRET_ID.to_string()),
+                    allow_row_data: saved.allow_row_data,
+                };
+                let api_key = secrets.get_secret(AI_KEYCHAIN_SECRET_ID).ok().flatten();
+                match rudmes_ai::complete_byok(&cfg, api_key.as_ref(), &fim_prompt).await {
+                    Ok(raw) => {
+                        let clean = rudmes_ai::strip_code_fences(&raw);
+                        Ok((!clean.is_empty()).then_some(clean))
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "BYOK inline completion skipped");
+                        Ok(None)
+                    }
+                }
+            });
+            cx.spawn(async move |_| match task.await {
+                Some(res) => res,
+                None => Ok(None),
+            })
+        }))
+    }
+    #[cfg(not(feature = "ai"))]
+    {
+        None
+    }
+}
+
+fn build_copilot_auth_callbacks(
+    #[cfg(feature = "ai")] copilot: Arc<rudmes_ai::CopilotManager>,
+    _bridge: TokioBridge,
+) -> CopilotAuthCallbacks {
+    #[cfg(feature = "ai")]
+    {
+        let cop_check = copilot.clone();
+        let br_check = _bridge.clone();
+        let cop_start = copilot.clone();
+        let br_start = _bridge.clone();
+        let cop_confirm = copilot.clone();
+        let br_confirm = _bridge.clone();
+        let cop_out = copilot;
+        let br_out = _bridge;
+
+        CopilotAuthCallbacks {
+            check_status: Some(Arc::new(move |binary, ui_state, window, cx| {
+                {
+                    let mut g = ui_state.write();
+                    g.busy = true;
+                    g.status_text = "Checking GitHub Copilot status…".to_string();
+                }
+                window.refresh();
+                let cop = cop_check.clone();
+                let win_h = window.window_handle();
+                br_check.spawn_to_gpui(
+                    cx,
+                    move |_| async move {
+                        tokio::task::spawn_blocking(move || {
+                            if !binary.is_empty() {
+                                cop.reconfigure(rudmes_ai::CopilotConfig {
+                                    enabled: true,
+                                    binary_path: binary,
+                                    ..Default::default()
+                                });
+                            }
+                            cop.check_auth_status()
+                        })
+                        .await
+                        .map_err(|e| format!("Task join error: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                    },
+                    move |res, cx| {
+                        {
+                            let mut g = ui_state.write();
+                            g.busy = false;
+                            match res {
+                                Ok(rudmes_ai::CopilotAuthStatus::SignedIn { user }) => {
+                                    g.signed_in_user = Some(user.clone());
+                                    g.device_flow = None;
+                                    g.status_text =
+                                        format!("Signed in to GitHub Copilot as @{user}");
+                                }
+                                Ok(rudmes_ai::CopilotAuthStatus::NotSignedIn) => {
+                                    g.signed_in_user = None;
+                                    g.status_text =
+                                        "Not signed in — click Sign in with GitHub".to_string();
+                                }
+                                Ok(rudmes_ai::CopilotAuthStatus::Error(msg)) => {
+                                    g.status_text = msg;
+                                }
+                                Err(err) => {
+                                    g.status_text = err;
+                                }
+                            }
+                        }
+                        let _ = win_h.update(cx, |_, w, _| w.refresh());
+                    },
+                );
+            })),
+            sign_in_start: Some(Arc::new(move |binary, ui_state, window, cx| {
+                {
+                    let mut g = ui_state.write();
+                    g.busy = true;
+                    g.device_flow = None;
+                    g.status_text = "Starting GitHub Device Flow…".to_string();
+                }
+                window.refresh();
+                let cop = cop_start.clone();
+                let win_h = window.window_handle();
+                br_start.spawn_to_gpui(
+                    cx,
+                    move |_| async move {
+                        tokio::task::spawn_blocking(move || {
+                            cop.reconfigure(rudmes_ai::CopilotConfig {
+                                enabled: true,
+                                binary_path: if binary.is_empty() {
+                                    "copilot-language-server".to_string()
+                                } else {
+                                    binary
+                                },
+                                ..Default::default()
+                            });
+                            cop.sign_in_initiate()
+                        })
+                        .await
+                        .map_err(|e| format!("Task join error: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                    },
+                    move |res, cx| {
+                        {
+                            let mut g = ui_state.write();
+                            g.busy = false;
+                            match res {
+                                Ok(rudmes_ai::SignInInitiateOutcome::AlreadySignedIn { user }) => {
+                                    g.signed_in_user = Some(user.clone());
+                                    g.device_flow = None;
+                                    g.status_text =
+                                        format!("Already signed in to GitHub Copilot as @{user}");
+                                }
+                                Ok(rudmes_ai::SignInInitiateOutcome::DeviceFlow(df)) => {
+                                    g.device_flow = Some(CopilotDeviceCodeInfo {
+                                        user_code: df.user_code.clone(),
+                                        verification_uri: df.verification_uri.clone(),
+                                        expires_in_secs: df.expires_in_secs,
+                                    });
+                                    g.status_text = format!(
+                                        "Copy code {}, authorize on GitHub, then click Confirm Sign-In",
+                                        df.user_code
+                                    );
+                                }
+                                Err(err) => {
+                                    g.status_text = err;
+                                }
+                            }
+                        }
+                        let _ = win_h.update(cx, |_, w, _| w.refresh());
+                    },
+                );
+            })),
+            sign_in_confirm: Some(Arc::new(move |binary, user_code, ui_state, window, cx| {
+                {
+                    let mut g = ui_state.write();
+                    g.busy = true;
+                    g.status_text = "Confirming GitHub Copilot authorization…".to_string();
+                }
+                window.refresh();
+                let cop = cop_confirm.clone();
+                let win_h = window.window_handle();
+                br_confirm.spawn_to_gpui(
+                    cx,
+                    move |_| async move {
+                        tokio::task::spawn_blocking(move || {
+                            if !binary.is_empty() {
+                                cop.reconfigure(rudmes_ai::CopilotConfig {
+                                    enabled: true,
+                                    binary_path: binary,
+                                    ..Default::default()
+                                });
+                            }
+                            cop.sign_in_confirm(&user_code)
+                        })
+                        .await
+                        .map_err(|e| format!("Task join error: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                    },
+                    move |res, cx| {
+                        {
+                            let mut g = ui_state.write();
+                            g.busy = false;
+                            match res {
+                                Ok(rudmes_ai::CopilotAuthStatus::SignedIn { user }) => {
+                                    g.signed_in_user = Some(user.clone());
+                                    g.device_flow = None;
+                                    g.status_text =
+                                        format!("Signed in to GitHub Copilot as @{user} — click Save AI Settings!");
+                                }
+                                Ok(rudmes_ai::CopilotAuthStatus::NotSignedIn) => {
+                                    g.status_text =
+                                        "Authorization still pending — complete on GitHub then click Confirm again.".to_string();
+                                }
+                                Ok(rudmes_ai::CopilotAuthStatus::Error(msg)) => {
+                                    g.status_text = msg;
+                                }
+                                Err(err) => {
+                                    g.status_text = err;
+                                }
+                            }
+                        }
+                        let _ = win_h.update(cx, |_, w, _| w.refresh());
+                    },
+                );
+            })),
+            sign_out: Some(Arc::new(move |ui_state, window, cx| {
+                {
+                    let mut g = ui_state.write();
+                    g.busy = true;
+                    g.status_text = "Signing out of GitHub Copilot…".to_string();
+                }
+                window.refresh();
+                let cop = cop_out.clone();
+                let win_h = window.window_handle();
+                br_out.spawn_to_gpui(
+                    cx,
+                    move |_| async move {
+                        tokio::task::spawn_blocking(move || {
+                            let res = cop.sign_out();
+                            cop.shutdown();
+                            res
+                        })
+                        .await
+                        .map_err(|e| format!("Task join error: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                    },
+                    move |res, cx| {
+                        {
+                            let mut g = ui_state.write();
+                            g.busy = false;
+                            g.signed_in_user = None;
+                            g.device_flow = None;
+                            g.status_text = match res {
+                                Ok(()) => "Signed out — Copilot subprocess stopped (0 MB)".into(),
+                                Err(err) => err,
+                            };
+                        }
+                        let _ = win_h.update(cx, |_, w, _| w.refresh());
+                    },
+                );
+            })),
+        }
+    }
+    #[cfg(not(feature = "ai"))]
+    {
+        CopilotAuthCallbacks::default()
     }
 }
 
@@ -357,6 +706,28 @@ fn main() -> Result<()> {
         .map(|cat| Arc::new(IntrospectionOrchestrator::new(cat)));
 
     let bridge = TokioBridge::new()?;
+    #[cfg(feature = "ai")]
+    let copilot_manager = {
+        let initial_ai = resolve_live_ai_settings(store.as_ref());
+        let mgr = Arc::new(rudmes_ai::CopilotManager::new(to_copilot_config(
+            &initial_ai,
+        )));
+        let reaper_mgr = mgr.clone();
+        // Zero-cost 60s idle reaper: kills Copilot LSP subprocess automatically after idle timeout.
+        let _ = bridge.spawn_cancellable(move |token| async move {
+            loop {
+                tokio::select! {
+                    () = token.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_secs(60)) => {
+                        if reaper_mgr.reap_if_idle(Instant::now()) {
+                            tracing::info!("Copilot LSP stopped automatically after idle timeout");
+                        }
+                    }
+                }
+            }
+        });
+        mgr
+    };
     let saved_window = store
         .as_ref()
         .and_then(|s| s.load_window_state().ok().flatten())
@@ -370,6 +741,8 @@ fn main() -> Result<()> {
     let store_for_quit = store.clone();
     let hist_for_quit = history_store.clone();
     let manager_for_quit = conn_manager.clone();
+    #[cfg(feature = "ai")]
+    let copilot_for_quit = copilot_manager.clone();
 
     app.run(move |cx| {
         gpui_component::init(cx);
@@ -381,6 +754,8 @@ fn main() -> Result<()> {
             let store = store_for_quit.clone();
             let hist = hist_for_quit.clone();
             let manager = manager_for_quit.clone();
+            #[cfg(feature = "ai")]
+            let copilot = copilot_for_quit.clone();
             move |_| {
                 tracing::info!(
                     active_tasks = bridge.active_task_count(),
@@ -388,6 +763,8 @@ fn main() -> Result<()> {
                     "graceful shutdown: cancelling tasks and closing DB/SSH sessions"
                 );
                 bridge.cancel_all();
+                #[cfg(feature = "ai")]
+                copilot.shutdown();
                 let mgr = manager.clone();
                 let st = store.clone();
                 let hst = hist.clone();
@@ -443,6 +820,8 @@ fn main() -> Result<()> {
         let manager_for_hooks = conn_manager.clone();
         let introspector_for_hooks = introspector.clone();
         let tofu_rx_for_win = tofu_rx_slot.clone();
+        #[cfg(feature = "ai")]
+        let copilot_for_hooks = copilot_manager.clone();
 
         cx.open_window(options, move |window, cx| {
             if let Some(mut tofu_rx) = tofu_rx_for_win.lock().take() {
@@ -979,14 +1358,31 @@ fn main() -> Result<()> {
                 catalog_store: cat_store_for_hooks.clone(),
                 history_store: hist_store_for_hooks,
                 ai_prompt: build_ai_prompt_hook(
+                    cat_store_for_hooks.clone(),
+                    store_for_win.clone(),
+                    secrets_for_hooks.clone(),
+                    #[cfg(feature = "ai")]
+                    copilot_for_hooks.clone(),
+                    bridge_for_hooks.clone(),
+                ),
+                inline_completion: build_inline_completion_hook(
                     cat_store_for_hooks,
                     store_for_win.clone(),
                     secrets_for_hooks.clone(),
+                    #[cfg(feature = "ai")]
+                    copilot_for_hooks.clone(),
+                    bridge_for_hooks.clone(),
+                ),
+                copilot_auth: build_copilot_auth_callbacks(
+                    #[cfg(feature = "ai")]
+                    copilot_for_hooks.clone(),
                     bridge_for_hooks.clone(),
                 ),
                 save_ai_settings: {
                     let st = store_for_win.clone();
                     let sec = secrets_for_hooks.clone();
+                    #[cfg(feature = "ai")]
+                    let cop = copilot_for_hooks;
                     Arc::new(move |req| {
                         if let Some(key_upd) = req.api_key_update {
                             match key_upd {
@@ -1003,6 +1399,8 @@ fn main() -> Result<()> {
                                 .set_setting("ai_settings", &req.config)
                                 .map_err(|e| e.to_string())?;
                         }
+                        #[cfg(feature = "ai")]
+                        cop.reconfigure(to_copilot_config(&req.config));
                         Ok(req.config)
                     })
                 },

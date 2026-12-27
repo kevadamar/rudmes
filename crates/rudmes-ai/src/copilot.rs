@@ -2,7 +2,9 @@
 //!
 //! Spawns `copilot-language-server --stdio` **only** when explicitly enabled
 //! (direct `Command::args` — never via `sh -c`), speaks `Content-Length`
-//! JSON-RPC frames over stdin/stdout, parses OAuth Device Flow challenges and
+//! JSON-RPC frames over stdin/stdout, maintains live `didOpen` / `didChange`
+//! document versions, supports OAuth Device Flow (`signInInitiate` /
+//! `signInConfirm` / `checkStatus` / `signOut`), parses
 //! `textDocument/inlineCompletion` items, and terminates cleanly after
 //! `idle_timeout_secs` (default 15 min) so idle RAM stays strictly < 60 MB!
 
@@ -10,6 +12,7 @@ use lsp_types::{Position, Uri};
 use parking_lot::Mutex;
 use rudmes_core::{AppError, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
@@ -24,7 +27,19 @@ pub enum CopilotState {
     Running,
 }
 
-/// Non-secret Copilot LSP configuration (OAuth token lives in OS Keychain).
+impl CopilotState {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled (0 MB)",
+            Self::Stopped => "Idle / Stopped (0 MB)",
+            Self::Starting => "Starting…",
+            Self::Running => "Running",
+        }
+    }
+}
+
+/// Non-secret Copilot LSP configuration (OAuth token lives in OS Keychain / LSP store).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopilotConfig {
     pub enabled: bool,
@@ -52,7 +67,23 @@ pub struct DeviceFlowPrompt {
     pub expires_in_secs: u64,
 }
 
-/// Manages lazy startup, stdio JSON-RPC framing, and idle shutdown of Copilot LSP.
+/// Current authentication state reported by `copilot-language-server`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopilotAuthStatus {
+    SignedIn { user: String },
+    NotSignedIn,
+    Error(String),
+}
+
+/// Result returned when initiating GitHub Copilot OAuth Device Flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignInInitiateOutcome {
+    AlreadySignedIn { user: String },
+    DeviceFlow(DeviceFlowPrompt),
+}
+
+/// Manages lazy startup, persistent stdio JSON-RPC framing, document sync,
+/// OAuth Device Flow, and idle auto-shutdown of `copilot-language-server`.
 #[derive(Clone)]
 pub struct CopilotManager {
     inner: Arc<Mutex<CopilotInner>>,
@@ -66,6 +97,7 @@ struct CopilotInner {
     stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
     next_id: u64,
+    open_docs: HashMap<String, i32>,
 }
 
 impl Drop for CopilotInner {
@@ -73,6 +105,194 @@ impl Drop for CopilotInner {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+}
+
+impl CopilotInner {
+    fn allocate_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn terminate_child(&mut self) {
+        self.stdin.take();
+        self.stdout.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.open_docs.clear();
+        self.last_activity = None;
+        self.state = if self.config.enabled {
+            CopilotState::Stopped
+        } else {
+            CopilotState::Disabled
+        };
+    }
+
+    fn write_frame(&mut self, frame: &str) -> Result<()> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(AppError::new(
+                ErrorCode::Connection,
+                "Copilot LSP session is not running",
+            ));
+        };
+        if let Err(err) = stdin
+            .write_all(frame.as_bytes())
+            .and_then(|_| stdin.flush())
+        {
+            self.terminate_child();
+            return Err(AppError::new(
+                ErrorCode::Connection,
+                format!("LSP write failed: {err}"),
+            ));
+        }
+        self.last_activity = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Sends a JSON-RPC request and reads frames until the matching `req_id` arrives,
+    /// skipping server notifications and acknowledging server-initiated requests.
+    fn request_matching(&mut self, req_id: u64, frame: &str) -> Result<serde_json::Value> {
+        self.write_frame(frame)?;
+
+        // Bound skipped server notifications so a misbehaving server can never spin forever.
+        for _ in 0..96 {
+            let body = {
+                let Some(stdout) = self.stdout.as_mut() else {
+                    return Err(AppError::new(
+                        ErrorCode::Connection,
+                        "Copilot LSP stdout unavailable",
+                    ));
+                };
+                match read_lsp_frame(stdout) {
+                    Ok(body) => body,
+                    Err(err) => {
+                        self.terminate_child();
+                        return Err(err);
+                    }
+                }
+            };
+            self.last_activity = Some(Instant::now());
+            let msg: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+                AppError::new(ErrorCode::Internal, format!("Invalid LSP JSON: {e}"))
+            })?;
+
+            let has_method = msg.get("method").is_some();
+            if let Some(id_val) = msg.get("id") {
+                if has_method {
+                    // Server-initiated request (e.g. `client/registerCapability`):
+                    // reply cleanly with null result so the server never blocks.
+                    let ack = encode_lsp_frame(&serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": null
+                    }));
+                    let _ = self.write_frame(&ack);
+                    continue;
+                }
+                if id_val.as_u64() == Some(req_id) {
+                    return Ok(msg);
+                }
+            }
+            // Otherwise it's a server notification (`window/logMessage`, `$/progress`, etc.) — skip.
+        }
+
+        Err(AppError::new(
+            ErrorCode::Connection,
+            "Copilot LSP did not return a matching JSON-RPC response",
+        ))
+    }
+
+    fn ensure_started_locked(&mut self) -> Result<()> {
+        if !self.config.enabled {
+            return Err(AppError::config("GitHub Copilot integration is disabled"));
+        }
+        if self.state == CopilotState::Running
+            && let Some(child) = self.child.as_mut()
+        {
+            match child.try_wait() {
+                Ok(None) => {
+                    self.last_activity = Some(Instant::now());
+                    return Ok(());
+                }
+                _ => {
+                    // Child exited unexpectedly; clean up and restart lazily.
+                    self.terminate_child();
+                }
+            }
+        }
+
+        self.state = CopilotState::Starting;
+        let binary = self.config.binary_path.clone();
+        let mut child = Command::new(&binary)
+            .arg("--stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                self.state = CopilotState::Stopped;
+                AppError::new(
+                    ErrorCode::Connection,
+                    format!("Failed to start Copilot LSP '{binary}': {e}"),
+                )
+                .with_remediation(
+                    "Install with `npm i -g @github/copilot-language-server` or configure its full path in Settings → AI & Copilot.",
+                )
+            })?;
+
+        let stdin = child.stdin.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.state = CopilotState::Stopped;
+            AppError::new(ErrorCode::Internal, "Copilot LSP stdin pipe unavailable")
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.state = CopilotState::Stopped;
+            AppError::new(ErrorCode::Internal, "Copilot LSP stdout pipe unavailable")
+        })?;
+
+        self.child = Some(child);
+        self.stdin = Some(stdin);
+        self.stdout = Some(BufReader::new(stdout));
+        self.open_docs.clear();
+
+        // Complete the full LSP initialize → initialized handshake.
+        let init_id = self.allocate_id();
+        let init_frame = CopilotManager::build_initialize_frame(init_id);
+        let init_resp = self.request_matching(init_id, &init_frame)?;
+        if let Some(err) = init_resp.get("error") {
+            self.terminate_child();
+            return Err(AppError::new(
+                ErrorCode::Connection,
+                format!("Copilot LSP initialize error: {err}"),
+            ));
+        }
+
+        let initialized = CopilotManager::build_initialized_notification();
+        self.write_frame(&initialized)?;
+
+        self.state = CopilotState::Running;
+        self.last_activity = Some(Instant::now());
+        Ok(())
+    }
+
+    fn sync_document_locked(&mut self, uri: &Uri, language_id: &str, text: &str) -> Result<()> {
+        let key = uri.as_str().to_string();
+        if let Some(ver) = self.open_docs.get_mut(&key) {
+            *ver = ver.saturating_add(1);
+            let next_ver = *ver;
+            let frame = CopilotManager::build_did_change_notification(uri, next_ver, text);
+            self.write_frame(&frame)
+        } else {
+            self.open_docs.insert(key, 1);
+            let frame = CopilotManager::build_did_open_notification(uri, language_id, 1, text);
+            self.write_frame(&frame)
         }
     }
 }
@@ -104,6 +324,7 @@ impl CopilotManager {
                 stdin: None,
                 stdout: None,
                 next_id: 1,
+                open_docs: HashMap::new(),
             })),
         }
     }
@@ -111,6 +332,19 @@ impl CopilotManager {
     #[must_use]
     pub fn state(&self) -> CopilotState {
         self.inner.lock().state
+    }
+
+    /// Updates live configuration (terminating subprocess cleanly if disabled or binary changed).
+    pub fn reconfigure(&self, next: CopilotConfig) {
+        let mut g = self.inner.lock();
+        let binary_changed = g.config.binary_path != next.binary_path;
+        let disabling = !next.enabled;
+        g.config = next;
+        if disabling || binary_changed {
+            g.terminate_child();
+        } else if g.state == CopilotState::Disabled {
+            g.state = CopilotState::Stopped;
+        }
     }
 
     /// Marks editor activity (used to reset the idle auto-shutdown timer).
@@ -121,84 +355,15 @@ impl CopilotManager {
         }
     }
 
-    /// Lazily spawns `copilot-language-server --stdio` if enabled and stopped.
+    /// Lazily spawns `copilot-language-server --stdio` and completes LSP handshake if needed.
     pub fn ensure_started(&self) -> Result<()> {
-        let mut g = self.inner.lock();
-        if !g.config.enabled {
-            return Err(AppError::config("GitHub Copilot integration is disabled"));
-        }
-        if g.state == CopilotState::Running && g.child.is_some() {
-            g.last_activity = Some(Instant::now());
-            return Ok(());
-        }
-        g.state = CopilotState::Starting;
-        let binary = g.config.binary_path.clone();
-        let mut child = Command::new(&binary)
-            .arg("--stdio")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                g.state = CopilotState::Stopped;
-                AppError::new(
-                    ErrorCode::Connection,
-                    format!("Failed to start Copilot LSP '{binary}': {e}"),
-                )
-                .with_remediation(
-                    "Install `copilot-language-server` or disable Copilot in Settings.",
-                )
-            })?;
-        let mut stdin = child.stdin.take().ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
-            g.state = CopilotState::Stopped;
-            AppError::new(ErrorCode::Internal, "Copilot LSP stdin pipe unavailable")
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
-            g.state = CopilotState::Stopped;
-            AppError::new(ErrorCode::Internal, "Copilot LSP stdout pipe unavailable")
-        })?;
-
-        let init_id = g.next_id;
-        g.next_id += 1;
-        let init_frame = Self::build_initialize_frame(init_id);
-        if let Err(e) = stdin
-            .write_all(init_frame.as_bytes())
-            .and_then(|_| stdin.flush())
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            g.state = CopilotState::Stopped;
-            return Err(AppError::new(
-                ErrorCode::Connection,
-                format!("Failed writing LSP initialize frame: {e}"),
-            ));
-        }
-
-        g.child = Some(child);
-        g.stdin = Some(stdin);
-        g.stdout = Some(BufReader::new(stdout));
-        g.state = CopilotState::Running;
-        g.last_activity = Some(Instant::now());
-        Ok(())
+        self.inner.lock().ensure_started_locked()
     }
 
-    /// Sends one LSP JSON-RPC request frame and reads the matching framed response body.
+    /// Sends one LSP JSON-RPC request frame and reads the next framed response body.
     pub fn send_and_receive(&self, frame: &str) -> Result<serde_json::Value> {
         let mut g = self.inner.lock();
-        let Some(stdin) = g.stdin.as_mut() else {
-            return Err(AppError::new(
-                ErrorCode::Connection,
-                "Copilot LSP session is not running",
-            ));
-        };
-        stdin
-            .write_all(frame.as_bytes())
-            .and_then(|_| stdin.flush())
-            .map_err(|e| AppError::new(ErrorCode::Connection, format!("LSP write failed: {e}")))?;
+        g.write_frame(frame)?;
         let Some(stdout) = g.stdout.as_mut() else {
             return Err(AppError::new(
                 ErrorCode::Connection,
@@ -213,17 +378,7 @@ impl CopilotManager {
 
     /// Terminates the subprocess cleanly (0 zombie processes).
     pub fn shutdown(&self) {
-        let mut g = self.inner.lock();
-        g.stdin.take();
-        g.stdout.take();
-        if let Some(mut child) = g.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        g.last_activity = None;
-        if g.config.enabled {
-            g.state = CopilotState::Stopped;
-        }
+        self.inner.lock().terminate_child();
     }
 
     /// Returns `true` and terminates subprocess if idle timeout elapsed.
@@ -244,6 +399,181 @@ impl CopilotManager {
         false
     }
 
+    /// Queries the live GitHub Copilot sign-in state via `checkStatus`.
+    pub fn check_auth_status(&self) -> Result<CopilotAuthStatus> {
+        let mut g = self.inner.lock();
+        g.ensure_started_locked()?;
+        let req_id = g.allocate_id();
+        let frame = encode_lsp_frame(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "checkStatus",
+            "params": { "options": { "localChecksOnly": false } }
+        }));
+        let resp = g.request_matching(req_id, &frame)?;
+        Ok(Self::parse_auth_status_response(&resp))
+    }
+
+    /// Initiates GitHub OAuth Device Flow (`signInInitiate` / `signIn`).
+    pub fn sign_in_initiate(&self) -> Result<SignInInitiateOutcome> {
+        let mut g = self.inner.lock();
+        g.ensure_started_locked()?;
+        let req_id = g.allocate_id();
+        let frame = Self::build_device_flow_init_frame(req_id);
+        let resp = g.request_matching(req_id, &frame)?;
+
+        // Some versions of `@github/copilot-language-server` use `signIn` instead of `signInInitiate`.
+        let resp = if resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(serde_json::Value::as_i64)
+            == Some(-32601)
+        {
+            let retry_id = g.allocate_id();
+            let retry_frame = encode_lsp_frame(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": retry_id,
+                "method": "signIn",
+                "params": {}
+            }));
+            g.request_matching(retry_id, &retry_frame)?
+        } else {
+            resp
+        };
+
+        if let Some(err) = resp.get("error") {
+            return Err(AppError::new(
+                ErrorCode::Connection,
+                format!("Copilot sign-in failed: {err}"),
+            ));
+        }
+
+        if let Some(flow) = Self::parse_device_flow_response(&resp) {
+            return Ok(SignInInitiateOutcome::DeviceFlow(flow));
+        }
+        if let CopilotAuthStatus::SignedIn { user } = Self::parse_auth_status_response(&resp) {
+            return Ok(SignInInitiateOutcome::AlreadySignedIn { user });
+        }
+
+        Err(AppError::new(
+            ErrorCode::Internal,
+            format!("Unexpected Copilot sign-in response: {resp}"),
+        ))
+    }
+
+    /// Confirms OAuth Device Flow completion after the user approves the code in browser.
+    pub fn sign_in_confirm(&self, user_code: &str) -> Result<CopilotAuthStatus> {
+        let mut g = self.inner.lock();
+        g.ensure_started_locked()?;
+        let req_id = g.allocate_id();
+        let frame = encode_lsp_frame(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "signInConfirm",
+            "params": { "userCode": user_code }
+        }));
+        let resp = g.request_matching(req_id, &frame)?;
+        if resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(serde_json::Value::as_i64)
+            == Some(-32601)
+        {
+            // Newer servers auto-complete via `signIn` and expose status through `checkStatus`.
+            drop(g);
+            return self.check_auth_status();
+        }
+        Ok(Self::parse_auth_status_response(&resp))
+    }
+
+    /// Signs out the current GitHub Copilot session cleanly.
+    pub fn sign_out(&self) -> Result<()> {
+        let mut g = self.inner.lock();
+        if g.state != CopilotState::Running {
+            return Ok(());
+        }
+        let req_id = g.allocate_id();
+        let frame = encode_lsp_frame(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "signOut",
+            "params": {}
+        }));
+        let _ = g.request_matching(req_id, &frame)?;
+        Ok(())
+    }
+
+    /// Syncs `sql` into the persistent Copilot LSP server via `didOpen` / `didChange`
+    /// and requests an inline completion at exact `(line, character)` caret position.
+    pub fn request_inline_completion_for_text(
+        &self,
+        uri_str: &str,
+        sql: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Option<String>> {
+        let uri: Uri = uri_str
+            .parse()
+            .map_err(|e| AppError::config(format!("Invalid LSP document URI: {e}")))?;
+
+        let mut g = self.inner.lock();
+        g.ensure_started_locked()?;
+        g.sync_document_locked(&uri, "sql", sql)?;
+
+        let req_id = g.allocate_id();
+        let frame =
+            Self::build_inline_completion_frame(req_id, &uri, Position::new(line, character));
+        let mut resp = g.request_matching(req_id, &frame)?;
+
+        // Fallback to legacy `getCompletions` if the installed server precedes LSP 3.18 inlineCompletion.
+        if resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(serde_json::Value::as_i64)
+            == Some(-32601)
+        {
+            let doc_ver = g.open_docs.get(uri.as_str()).copied().unwrap_or(1);
+            let retry_id = g.allocate_id();
+            let retry_frame = encode_lsp_frame(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": retry_id,
+                "method": "getCompletions",
+                "params": {
+                    "doc": {
+                        "uri": uri.as_str(),
+                        "version": doc_ver,
+                        "languageId": "sql",
+                        "position": Position::new(line, character)
+                    }
+                }
+            }));
+            resp = g.request_matching(retry_id, &retry_frame)?;
+        }
+
+        if let Some(err) = resp.get("error") {
+            return Err(AppError::new(
+                ErrorCode::Connection,
+                format!("Copilot inlineCompletion error: {err}"),
+            ));
+        }
+
+        let raw = Self::parse_inline_completion_response(&resp);
+        Ok(raw.and_then(|txt| {
+            let trimmed = strip_line_prefix_overlap(sql, line, character, &txt);
+            (!trimmed.is_empty()).then_some(trimmed)
+        }))
+    }
+
+    /// Backwards-compatible helper requesting completion for an already-synced URI.
+    pub fn request_inline_completion(
+        &self,
+        uri_str: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Option<String>> {
+        self.request_inline_completion_for_text(uri_str, "", line, character)
+    }
+
     /// Encodes an LSP `initialize` JSON-RPC frame.
     #[must_use]
     pub fn build_initialize_frame(request_id: u64) -> String {
@@ -253,15 +583,68 @@ impl CopilotManager {
             "method": "initialize",
             "params": {
                 "processId": std::process::id(),
-                "capabilities": {},
-                "clientInfo": { "name": "rudmes", "version": env!("CARGO_PKG_VERSION") }
+                "clientInfo": { "name": "rudmes", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": {
+                    "textDocument": {
+                        "inlineCompletion": { "dynamicRegistration": false }
+                    }
+                },
+                "workspaceFolders": null
             }
         }))
     }
 
-    /// Encodes a Copilot OAuth Device Flow `signInInitiate` frame.
+    /// Encodes the LSP `initialized` notification.
     #[must_use]
-    pub fn build_sign_in_initiate_frame(request_id: u64) -> String {
+    pub fn build_initialized_notification() -> String {
+        encode_lsp_frame(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {}
+        }))
+    }
+
+    /// Encodes an LSP `textDocument/didOpen` notification.
+    #[must_use]
+    pub fn build_did_open_notification(
+        doc_uri: &Uri,
+        language_id: &str,
+        version: i32,
+        text: &str,
+    ) -> String {
+        encode_lsp_frame(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": doc_uri.as_str(),
+                    "languageId": language_id,
+                    "version": version,
+                    "text": text
+                }
+            }
+        }))
+    }
+
+    /// Encodes an LSP `textDocument/didChange` full-sync notification.
+    #[must_use]
+    pub fn build_did_change_notification(doc_uri: &Uri, version: i32, text: &str) -> String {
+        encode_lsp_frame(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {
+                    "uri": doc_uri.as_str(),
+                    "version": version
+                },
+                "contentChanges": [{ "text": text }]
+            }
+        }))
+    }
+
+    /// Encodes a `signInInitiate` Device Flow OAuth request frame.
+    #[must_use]
+    pub fn build_device_flow_init_frame(request_id: u64) -> String {
         encode_lsp_frame(&serde_json::json!({
             "jsonrpc": "2.0",
             "id": request_id,
@@ -284,12 +667,12 @@ impl CopilotManager {
             "params": {
                 "textDocument": { "uri": doc_uri.as_str() },
                 "position": position,
-                "context": { "triggerKind": 1 }
+                "context": { "triggerKind": 2 }
             }
         }))
     }
 
-    /// Parses an OAuth Device Flow challenge returned by `signInInitiate`.
+    /// Parses an OAuth Device Flow challenge returned by `signInInitiate` / `signIn`.
     #[must_use]
     pub fn parse_device_flow_response(resp: &serde_json::Value) -> Option<DeviceFlowPrompt> {
         let result = resp.get("result")?;
@@ -303,42 +686,90 @@ impl CopilotManager {
         })
     }
 
-    /// Sends one `textDocument/inlineCompletion` request for `(uri_str, line, character)`.
-    pub fn request_inline_completion(
-        &self,
-        uri_str: &str,
-        line: u32,
-        character: u32,
-    ) -> Result<Option<String>> {
-        self.ensure_started()?;
-        let uri: Uri = uri_str
-            .parse()
-            .map_err(|e| AppError::config(format!("Invalid LSP document URI: {e}")))?;
-        let req_id = {
-            let mut g = self.inner.lock();
-            let id = g.next_id;
-            g.next_id += 1;
-            id
+    /// Parses `checkStatus` / `signInConfirm` responses into [`CopilotAuthStatus`].
+    #[must_use]
+    pub fn parse_auth_status_response(resp: &serde_json::Value) -> CopilotAuthStatus {
+        if let Some(err) = resp.get("error") {
+            return CopilotAuthStatus::Error(
+                err.get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or_else(|| err.to_string(), str::to_string),
+            );
+        }
+        let Some(result) = resp.get("result") else {
+            return CopilotAuthStatus::NotSignedIn;
         };
-        let frame =
-            Self::build_inline_completion_frame(req_id, &uri, Position::new(line, character));
-        let resp = self.send_and_receive(&frame)?;
-        Ok(Self::parse_inline_completion_response(&resp))
+        let status = result
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if matches!(status, "OK" | "MaybeOk" | "AlreadySignedIn") {
+            let user = result
+                .get("user")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("GitHub user")
+                .to_string();
+            CopilotAuthStatus::SignedIn { user }
+        } else if status.eq_ignore_ascii_case("NotSignedIn") || status.is_empty() {
+            CopilotAuthStatus::NotSignedIn
+        } else {
+            CopilotAuthStatus::Error(format!("Copilot status: {status}"))
+        }
     }
 
-    /// Extracts the first completion suggestion from `textDocument/inlineCompletion`.
+    /// Extracts the first completion suggestion from `textDocument/inlineCompletion`
+    /// or legacy `getCompletions`.
     #[must_use]
     pub fn parse_inline_completion_response(resp: &serde_json::Value) -> Option<String> {
-        let items = resp
-            .get("result")
-            .and_then(|r| r.get("items").or(Some(r)))
-            .and_then(serde_json::Value::as_array)?;
-        items
-            .first()
-            .and_then(|item| item.get("insertText"))
+        let result = resp.get("result")?;
+        // LSP 3.18 `textDocument/inlineCompletion`: `{ items: [{ insertText }] }` or `[ { insertText } ]`.
+        if let Some(items) = result
+            .get("items")
+            .or(Some(result))
+            .and_then(serde_json::Value::as_array)
+            && let Some(first) = items.first()
+        {
+            if let Some(txt) = first.get("insertText").and_then(serde_json::Value::as_str) {
+                return Some(txt.to_string());
+            }
+            if let Some(txt) = first
+                .get("insertText")
+                .and_then(|v| v.get("value"))
+                .and_then(serde_json::Value::as_str)
+            {
+                return Some(txt.to_string());
+            }
+        }
+        // Legacy `getCompletions`: `{ completions: [{ text }] }`.
+        result
+            .get("completions")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     }
+}
+
+/// Removes an already-typed line prefix when Copilot returns full-line `insertText`
+/// so inserting at `cursor..cursor` never duplicates what the user already typed.
+#[must_use]
+pub fn strip_line_prefix_overlap(
+    sql: &str,
+    line: u32,
+    character: u32,
+    insert_text: &str,
+) -> String {
+    let Some(cur_line) = sql.lines().nth(line as usize) else {
+        return insert_text.to_string();
+    };
+    let prefix: String = cur_line.chars().take(character as usize).collect();
+    if !prefix.is_empty()
+        && let Some(rest) = insert_text.strip_prefix(&prefix)
+    {
+        return rest.to_string();
+    }
+    insert_text.to_string()
 }
 
 /// Encodes a JSON value into an LSP `Content-Length` framed message.
@@ -406,6 +837,14 @@ mod tests {
         assert!(mgr.ensure_started().is_err());
 
         let uri: Uri = "file:///tmp/console.sql".parse().unwrap();
+        let open_frame =
+            CopilotManager::build_did_open_notification(&uri, "sql", 1, "SELECT * FROM ");
+        assert!(open_frame.contains("textDocument/didOpen"));
+
+        let change_frame =
+            CopilotManager::build_did_change_notification(&uri, 2, "SELECT * FROM users");
+        assert!(change_frame.contains("textDocument/didChange"));
+
         let frame = CopilotManager::build_inline_completion_frame(1, &uri, Position::new(0, 7));
         assert!(frame.starts_with("Content-Length: "));
         let mut cursor = BufReader::new(frame.as_bytes());
@@ -428,5 +867,36 @@ mod tests {
             "result": { "items": [{ "insertText": "FROM users WHERE active = true" }] }
         }));
         assert_eq!(text.as_deref(), Some("FROM users WHERE active = true"));
+
+        let legacy = CopilotManager::parse_inline_completion_response(&serde_json::json!({
+            "result": { "completions": [{ "text": "LIMIT 50;" }] }
+        }));
+        assert_eq!(legacy.as_deref(), Some("LIMIT 50;"));
+    }
+
+    #[test]
+    fn parses_auth_status_and_strips_line_prefix_overlap() {
+        assert_eq!(
+            CopilotManager::parse_auth_status_response(&serde_json::json!({
+                "result": { "status": "OK", "user": "kevadamar" }
+            })),
+            CopilotAuthStatus::SignedIn {
+                user: "kevadamar".into()
+            }
+        );
+        assert_eq!(
+            CopilotManager::parse_auth_status_response(&serde_json::json!({
+                "result": { "status": "NotSignedIn" }
+            })),
+            CopilotAuthStatus::NotSignedIn
+        );
+        assert_eq!(
+            strip_line_prefix_overlap("SELECT * FROM br", 0, 16, "SELECT * FROM branch LIMIT 100;"),
+            "anch LIMIT 100;"
+        );
+        assert_eq!(
+            strip_line_prefix_overlap("SELECT * FROM ", 0, 14, "branch WHERE active = 1;"),
+            "branch WHERE active = 1;"
+        );
     }
 }

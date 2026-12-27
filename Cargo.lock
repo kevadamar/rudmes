@@ -7903,8 +7903,10 @@ dependencies = [
 name = "rudmes-ui"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "gpui",
  "gpui-component",
+ "lsp-types",
  "parking_lot 0.13.0",
  "regex",
  "rudmes-core",

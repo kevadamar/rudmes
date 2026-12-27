@@ -70,6 +70,49 @@ pub fn build_sql_prompt(mode: SqlPromptMode, schema_ddl: &str, user_request: &st
     ))
 }
 
+/// Builds a compact Fill-In-the-Middle (FIM) inline completion prompt at the exact caret.
+#[must_use]
+pub fn build_fim_sql_prompt(schema_ddl: &str, prefix: &str, suffix: &str) -> String {
+    let prefix_tail = if prefix.len() > 2000 {
+        let mut cut = prefix.len() - 2000;
+        while cut < prefix.len() && !prefix.is_char_boundary(cut) {
+            cut += 1;
+        }
+        &prefix[cut..]
+    } else {
+        prefix
+    };
+    let suffix_head = if suffix.len() > 600 {
+        let mut cut = 600;
+        while cut > 0 && !suffix.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &suffix[..cut]
+    } else {
+        suffix
+    };
+    sanitize_prompt_text(&format!(
+        "Complete ONLY the SQL text to insert at <CURSOR>. Output raw SQL continuation only — no markdown fences, no explanation, do not repeat the prefix.\n\nSchema Context (DDL only — no row data):\n{schema_ddl}\n\nSQL:\n{prefix_tail}<CURSOR>{suffix_head}"
+    ))
+}
+
+/// Strips surrounding markdown code fences (```` ```sql ... ``` ````) from model responses
+/// so inline ghost-text insertions stay pure SQL.
+#[must_use]
+pub fn strip_code_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_open = if let Some(rest) = trimmed.strip_prefix("```") {
+        rest.find('\n').map_or(rest, |idx| &rest[idx + 1..])
+    } else {
+        trimmed
+    };
+    let without_close = without_open
+        .trim_end()
+        .strip_suffix("```")
+        .unwrap_or(without_open);
+    without_close.trim_matches('\n').to_string()
+}
+
 /// Issues a single non-blocking completion request to the configured BYOK endpoint.
 /// Returns `Err` immediately when disabled (zero idle network/RAM cost!).
 pub async fn complete_byok(
@@ -183,5 +226,12 @@ mod tests {
         );
         let prompt = build_sql_prompt(SqlPromptMode::Generate, "-- TABLE users(id)", "count users");
         assert!(prompt.contains("no row data"));
+        assert_eq!(
+            strip_code_fences("```sql\nWHERE active = 1\n```"),
+            "WHERE active = 1"
+        );
+        let fim = build_fim_sql_prompt("-- TABLE branch(id)", "SELECT * FROM br", ";");
+        assert!(fim.contains("<CURSOR>"));
+        assert!(fim.contains("no row data"));
     }
 }

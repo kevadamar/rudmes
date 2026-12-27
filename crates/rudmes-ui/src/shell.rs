@@ -39,9 +39,10 @@ use crate::safety_dialogs::{
     QuitChoice, open_destructive_confirm_dialog, open_quit_confirm_dialog,
 };
 use crate::settings_dialog::{
-    AiSettingsConfig, AiSettingsSaveRequest, SettingsTab, open_settings_dialog,
+    AiSettingsConfig, AiSettingsSaveRequest, CopilotAuthCallbacks, SettingsTab,
+    open_settings_dialog,
 };
-use crate::sql_console::{ConsoleCallbacks, SqlConsolePanel};
+use crate::sql_console::{ConsoleCallbacks, InlineCompletionHook, SqlConsolePanel};
 use crate::sql_dialogs::{open_completion_dialog, open_intentions_dialog, open_templates_dialog};
 use crate::sync::identifier_at_offset;
 use crate::theme::{
@@ -201,6 +202,8 @@ pub struct ShellHooks {
     pub catalog_store: Option<CatalogStore>,
     pub history_store: Option<HistoryStore>,
     pub ai_prompt: Option<AiPromptHook>,
+    pub inline_completion: Option<InlineCompletionHook>,
+    pub copilot_auth: CopilotAuthCallbacks,
     pub save_ai_settings: SaveAiSettingsHook,
     pub has_ai_api_key: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -247,6 +250,8 @@ impl Default for ShellHooks {
             catalog_store: None,
             history_store: None,
             ai_prompt: None,
+            inline_completion: None,
+            copilot_auth: CopilotAuthCallbacks::default(),
             save_ai_settings: Arc::new(|req| Ok(req.config)),
             has_ai_api_key: Arc::new(|| false),
         }
@@ -281,7 +286,7 @@ pub struct WorkspaceShell {
     telemetry: TelemetrySnapshot,
     show_memory_hud: bool,
     zoom_scale: f32,
-    ai_settings: AiSettingsConfig,
+    ai_settings: Arc<RwLock<AiSettingsConfig>>,
     status_message: SharedString,
     _subscriptions: Vec<Subscription>,
 }
@@ -682,14 +687,16 @@ impl WorkspaceShell {
             .map(clamp_zoom)
             .unwrap_or(1.0);
         let zoom_scale = apply_zoom_scale(saved_zoom, window, cx);
-        let ai_settings = store
-            .as_ref()
-            .and_then(|s| {
-                s.get_setting::<AiSettingsConfig>("ai_settings")
-                    .ok()
-                    .flatten()
-            })
-            .unwrap_or_default();
+        let ai_settings = Arc::new(RwLock::new(
+            store
+                .as_ref()
+                .and_then(|s| {
+                    s.get_setting::<AiSettingsConfig>("ai_settings")
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_default(),
+        ));
 
         let telemetry = TelemetrySnapshot {
             rss_mb: (hooks.read_rss_mb)(),
@@ -1056,7 +1063,8 @@ impl WorkspaceShell {
                     let w = w.clone();
                     cx.defer(move |cx| {
                         let _ = w.update(cx, |this, cx| {
-                            if !this.ai_settings.enabled || !this.ai_settings.inline_ghost_text {
+                            let cfg = this.ai_settings.read().clone();
+                            if !cfg.enabled || !cfg.inline_ghost_text {
                                 return;
                             }
                             let Some(hook) = this.hooks.ai_prompt.clone() else {
@@ -1173,6 +1181,9 @@ impl WorkspaceShell {
         });
         let cbs = self.build_console_callbacks(cx);
         let store = self.store.clone();
+        let catalog = self.hooks.catalog_store.clone();
+        let ai_settings = self.ai_settings.clone();
+        let inline_completion = self.hooks.inline_completion.clone();
         let id_clone = id.clone();
         let panel = cx.new(|cx| {
             SqlConsolePanel::new(
@@ -1182,6 +1193,9 @@ impl WorkspaceShell {
                 ds,
                 file_path,
                 store,
+                catalog,
+                ai_settings,
+                inline_completion,
                 cbs,
                 window,
                 cx,
@@ -1822,7 +1836,8 @@ impl WorkspaceShell {
         };
         let has_key = (self.hooks.has_ai_api_key)();
         let ai_available = self.hooks.ai_prompt.is_some();
-        let initial_ai = self.ai_settings.clone();
+        let initial_ai = self.ai_settings.read().clone();
+        let copilot_auth = self.hooks.copilot_auth.clone();
         let weak = cx.weak_entity();
         open_settings_dialog(
             preset,
@@ -1830,6 +1845,7 @@ impl WorkspaceShell {
             initial_ai,
             has_key,
             ai_available,
+            copilot_auth,
             Some(Rc::new(move |req, _w, cx| {
                 let weak = weak.clone();
                 cx.defer(move |cx| {
@@ -1840,7 +1856,7 @@ impl WorkspaceShell {
                             } else {
                                 "AI disabled (0 MB idle overhead)".to_string()
                             };
-                            this.ai_settings = saved;
+                            *this.ai_settings.write() = saved;
                             this.set_notice(format!("Saved AI settings — {label}"), cx);
                         }
                         Err(err) => {
@@ -2708,7 +2724,7 @@ impl WorkspaceShell {
                                     SHORTCUT_AI_PROMPT,
                                 ))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.ai_settings.enabled {
+                                    if this.ai_settings.read().enabled {
                                         window.dispatch_action(Box::new(AiInlinePrompt), cx);
                                     } else {
                                         this.open_settings_dialog_on(
@@ -3285,12 +3301,9 @@ impl Render for WorkspaceShell {
                     })
                     .unwrap_or_default();
                 let ai_hook = this.hooks.ai_prompt.clone();
-                let ai_enabled = ai_hook.is_some() && this.ai_settings.enabled;
-                let provider_summary = format!(
-                    "{} ({})",
-                    this.ai_settings.backend.label(),
-                    this.ai_settings.model
-                );
+                let ai_cfg = this.ai_settings.read().clone();
+                let ai_enabled = ai_hook.is_some() && ai_cfg.enabled;
+                let provider_summary = format!("{} ({})", ai_cfg.backend.label(), ai_cfg.model);
                 let weak = cx.weak_entity();
                 let weak_cfg = cx.weak_entity();
                 open_ai_prompt_dialog(

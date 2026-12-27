@@ -99,6 +99,27 @@ impl TokioBridge {
         (TaskHandle { id, token }, rx)
     }
 
+    /// Spawns a background Tokio task and returns a cancellable `gpui::Task<Option<T>>`.
+    /// Dropping the returned GPUI task automatically signals cooperative cancellation.
+    pub fn spawn_gpui_task<T, F, Fut>(&self, cx: &mut App, build: F) -> gpui::Task<Option<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        struct CancelOnDrop(TaskHandle);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let (handle, rx) = self.spawn_cancellable(build);
+        cx.spawn(async move |_| {
+            let _guard = CancelOnDrop(handle);
+            rx.await.ok()
+        })
+    }
+
     /// Spawns a background Tokio task and invokes `on_complete` on the GPUI main
     /// thread as soon as the oneshot completes (no polling loop).
     pub fn spawn_to_gpui<T, F, Fut, C>(&self, cx: &mut App, build: F, on_complete: C) -> TaskHandle

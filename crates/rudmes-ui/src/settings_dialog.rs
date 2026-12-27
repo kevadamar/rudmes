@@ -12,13 +12,13 @@ use crate::theme::{
     hex_to_hsla, tabular_nums,
 };
 use gpui::{
-    App, AppContext as _, IntoElement as _, ParentElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClipboardItem, IntoElement as _, ParentElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::theme::ActiveTheme as _;
-use gpui_component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use parking_lot::RwLock;
 use rudmes_core::SecretString;
 use serde::{Deserialize, Serialize};
@@ -148,6 +148,61 @@ impl std::fmt::Debug for AiSettingsSaveRequest {
 
 pub type SaveAiSettingsCb = Rc<dyn Fn(AiSettingsSaveRequest, &mut Window, &mut App)>;
 
+/// Device Flow verification details shown while authenticating with GitHub Copilot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopilotDeviceCodeInfo {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in_secs: u64,
+}
+
+/// Live GitHub Copilot authentication state rendered inside Settings → AI & Copilot.
+#[derive(Debug, Clone)]
+pub struct CopilotAuthUiState {
+    pub status_text: String,
+    pub signed_in_user: Option<String>,
+    pub device_flow: Option<CopilotDeviceCodeInfo>,
+    pub busy: bool,
+}
+
+impl Default for CopilotAuthUiState {
+    fn default() -> Self {
+        Self {
+            status_text: "Idle (0 MB) — click Check Status or Sign in with GitHub".to_string(),
+            signed_in_user: None,
+            device_flow: None,
+            busy: false,
+        }
+    }
+}
+
+pub type CopilotCheckStatusHook =
+    Arc<dyn Fn(String, Arc<RwLock<CopilotAuthUiState>>, &mut Window, &mut App) + Send + Sync>;
+pub type CopilotSignInStartHook =
+    Arc<dyn Fn(String, Arc<RwLock<CopilotAuthUiState>>, &mut Window, &mut App) + Send + Sync>;
+pub type CopilotSignInConfirmHook = Arc<
+    dyn Fn(String, String, Arc<RwLock<CopilotAuthUiState>>, &mut Window, &mut App) + Send + Sync,
+>;
+pub type CopilotSignOutHook =
+    Arc<dyn Fn(Arc<RwLock<CopilotAuthUiState>>, &mut Window, &mut App) + Send + Sync>;
+
+/// Interactive GitHub Copilot LSP OAuth Device Flow callbacks injected from `rudmes-app`.
+#[derive(Clone, Default)]
+pub struct CopilotAuthCallbacks {
+    pub check_status: Option<CopilotCheckStatusHook>,
+    pub sign_in_start: Option<CopilotSignInStartHook>,
+    pub sign_in_confirm: Option<CopilotSignInConfirmHook>,
+    pub sign_out: Option<CopilotSignOutHook>,
+}
+
+impl std::fmt::Debug for CopilotAuthCallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopilotAuthCallbacks")
+            .field("configured", &self.sign_in_start.is_some())
+            .finish()
+    }
+}
+
 /// Opens the multi-tab Settings dialog (Appearance & Zoom, AI & Copilot, Keymap).
 #[allow(clippy::too_many_arguments)]
 pub fn open_settings_dialog(
@@ -156,6 +211,7 @@ pub fn open_settings_dialog(
     initial_ai: AiSettingsConfig,
     has_saved_api_key: bool,
     ai_runtime_available: bool,
+    copilot_auth: CopilotAuthCallbacks,
     on_save_ai: Option<SaveAiSettingsCb>,
     window: &mut Window,
     cx: &mut App,
@@ -163,6 +219,7 @@ pub fn open_settings_dialog(
     let active_tab = Rc::new(Cell::new(initial_tab));
     let selected_preset = Rc::new(Cell::new(current_preset));
     let ai_state = Arc::new(RwLock::new(initial_ai.clone()));
+    let copilot_ui = Arc::new(RwLock::new(CopilotAuthUiState::default()));
     let key_present = Rc::new(Cell::new(has_saved_api_key));
     let clear_key_flag = Rc::new(Cell::new(false));
 
@@ -583,6 +640,19 @@ pub fn open_settings_dialog(
                         )
                     })
                     .when(is_copilot, |d| {
+                        let copilot_snap = copilot_ui.read().clone();
+                        let auth_check = copilot_auth.check_status.clone();
+                        let auth_start = copilot_auth.sign_in_start.clone();
+                        let auth_confirm = copilot_auth.sign_in_confirm.clone();
+                        let auth_out = copilot_auth.sign_out.clone();
+                        let ui_check = copilot_ui.clone();
+                        let ui_start = copilot_ui.clone();
+                        let ui_confirm = copilot_ui.clone();
+                        let ui_out = copilot_ui.clone();
+                        let bin_check = copilot_bin_in.clone();
+                        let bin_start = copilot_bin_in.clone();
+                        let bin_confirm = copilot_bin_in.clone();
+
                         d.child(
                             v_flex()
                                 .gap_2()
@@ -629,8 +699,225 @@ pub fn open_settings_dialog(
                                                 .child("Auto-reaps subprocess after inactivity"),
                                         ),
                                 )
+                                .child(
+                                    v_flex()
+                                        .gap_1p5()
+                                        .p_2()
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(ink)
+                                        .bg(tint)
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme.foreground)
+                                                        .child(copilot_snap.status_text.clone()),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new("cop-signin")
+                                                                .primary()
+                                                                .xsmall()
+                                                                .border_1()
+                                                                .border_color(ink)
+                                                                .disabled(
+                                                                    copilot_snap.busy
+                                                                        || auth_start.is_none(),
+                                                                )
+                                                                .label("Sign in with GitHub")
+                                                                .on_click(move |_, window, cx| {
+                                                                    let bin = bin_start
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .trim()
+                                                                        .to_string();
+                                                                    if let Some(cb) = &auth_start {
+                                                                        cb(
+                                                                            bin,
+                                                                            ui_start.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("cop-check")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .border_1()
+                                                                .border_color(ink)
+                                                                .disabled(
+                                                                    copilot_snap.busy
+                                                                        || auth_check.is_none(),
+                                                                )
+                                                                .label("Check")
+                                                                .on_click(move |_, window, cx| {
+                                                                    let bin = bin_check
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .trim()
+                                                                        .to_string();
+                                                                    if let Some(cb) = &auth_check {
+                                                                        cb(
+                                                                            bin,
+                                                                            ui_check.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .when(
+                                                            copilot_snap.signed_in_user.is_some(),
+                                                            |r| {
+                                                                r.child(
+                                                                    Button::new("cop-signout")
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .disabled(
+                                                                            copilot_snap.busy
+                                                                                || auth_out
+                                                                                    .is_none(),
+                                                                        )
+                                                                        .label("Sign Out")
+                                                                        .on_click(
+                                                                            move |_, window, cx| {
+                                                                                if let Some(cb) =
+                                                                                    &auth_out
+                                                                                {
+                                                                                    cb(
+                                                                                        ui_out
+                                                                                            .clone(),
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        ),
+                                                                )
+                                                            },
+                                                        ),
+                                                ),
+                                        )
+                                        .when_some(copilot_snap.device_flow.clone(), |box_d, df| {
+                                            let code_copy = df.user_code.clone();
+                                            let uri_open = df.verification_uri.clone();
+                                            let code_confirm = df.user_code.clone();
+                                            box_d.child(
+                                                v_flex()
+                                                    .mt_1()
+                                                    .p_2()
+                                                    .gap_1p5()
+                                                    .rounded(px(4.0))
+                                                    .border_2()
+                                                    .border_color(ink)
+                                                    .bg(theme.background)
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(
+                                                                        "One-time GitHub Device Code:",
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_2()
+                                                                    .py_0p5()
+                                                                    .rounded(px(3.0))
+                                                                    .border_1()
+                                                                    .border_color(ink)
+                                                                    .bg(tint)
+                                                                    .font_family(mono.clone())
+                                                                    .font_features(tabular_nums())
+                                                                    .text_sm()
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::EXTRA_BOLD,
+                                                                    )
+                                                                    .text_color(theme.foreground)
+                                                                    .child(df.user_code.clone()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                Button::new("cop-copy-open")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .border_1()
+                                                                    .border_color(ink)
+                                                                    .icon(
+                                                                        Icon::empty()
+                                                                            .path("icons/copy.svg"),
+                                                                    )
+                                                                    .label("Copy Code & Open GitHub")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                code_copy.clone(),
+                                                                            ),
+                                                                        );
+                                                                        cx.open_url(&uri_open);
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                Button::new("cop-confirm")
+                                                                    .primary()
+                                                                    .xsmall()
+                                                                    .border_1()
+                                                                    .border_color(ink)
+                                                                    .disabled(
+                                                                        copilot_snap.busy
+                                                                            || auth_confirm
+                                                                                .is_none(),
+                                                                    )
+                                                                    .label("Confirm Sign-In")
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            let bin = bin_confirm
+                                                                                .read(cx)
+                                                                                .value()
+                                                                                .trim()
+                                                                                .to_string();
+                                                                            if let Some(cb) =
+                                                                                &auth_confirm
+                                                                            {
+                                                                                cb(
+                                                                                    bin,
+                                                                                    code_confirm
+                                                                                        .clone(),
+                                                                                    ui_confirm
+                                                                                        .clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                        }),
+                                )
                                 .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                    "Lazy-spawns `copilot-language-server --stdio` only on first AI request (0 MB RAM when idle).",
+                                    "Requires `@github/copilot-language-server` (`npm i -g @github/copilot-language-server`). Spawns lazily on first completion and auto-kills when idle.",
                                 )),
                         )
                     })

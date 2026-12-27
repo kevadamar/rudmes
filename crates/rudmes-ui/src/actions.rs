@@ -108,6 +108,7 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-=", ZoomIn, None),
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("cmd-0", ZoomReset, None),
+        KeyBinding::new("ctrl-space", gpui_component::input::ShowCompletions, None),
         KeyBinding::new("cmd-q", QuitApp, None),
     ]
 }
