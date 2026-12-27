@@ -139,6 +139,7 @@ criterion = "0.8.2"
 gpui = { path = "vendor/gpui" }
 gpui-macros = { path = "vendor/gpui-macros" }
 gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
 
 [workspace.lints.rust]

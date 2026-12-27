@@ -1,6 +1,6 @@
 //! Strict owner-only filesystem permission helpers (`0700` dir, `0600` file).
 
-use rudmes_core::{AppError, ErrorCode, Result};
+use rudmes_core::{AppError, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -45,10 +45,10 @@ pub fn ensure_secure_file(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o600);
         fs::set_permissions(path, perms).map_err(|e| {
-            AppError::new(
-                ErrorCode::Storage,
-                format!("Failed to set 0600 permissions on {}: {e}", path.display()),
-            )
+            AppError::storage(format!(
+                "Failed to set 0600 permissions on {}: {e}",
+                path.display()
+            ))
             .with_source(e)
         })?;
     }
