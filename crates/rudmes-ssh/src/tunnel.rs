@@ -306,19 +306,38 @@ async fn authenticate(
                 .success()
         }
         SshAuthKind::Agent => {
-            let sock = std::env::var("SSH_AUTH_SOCK").map_err(|_| {
-                AppError::new(
-                    ErrorCode::Authentication,
-                    "SSH agent socket (SSH_AUTH_SOCK) is not set",
-                )
-                .with_remediation("Start ssh-agent or switch SSH auth to Private Key / Password.")
-            })?;
-            let mut agent = AgentClient::connect_uds(sock).await.map_err(|e| {
-                AppError::new(
-                    ErrorCode::Authentication,
-                    format!("Failed to connect to ssh-agent: {e}"),
-                )
-            })?;
+            #[cfg(unix)]
+            let mut agent = {
+                let sock = std::env::var("SSH_AUTH_SOCK").map_err(|_| {
+                    AppError::new(
+                        ErrorCode::Authentication,
+                        "SSH agent socket (SSH_AUTH_SOCK) is not set",
+                    )
+                    .with_remediation(
+                        "Start ssh-agent or switch SSH auth to Private Key / Password.",
+                    )
+                })?;
+                AgentClient::connect_uds(sock).await.map_err(|e| {
+                    AppError::new(
+                        ErrorCode::Authentication,
+                        format!("Failed to connect to ssh-agent: {e}"),
+                    )
+                })?
+            };
+            #[cfg(windows)]
+            let mut agent = {
+                let pipe = std::env::var("SSH_AUTH_SOCK")
+                    .unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".to_string());
+                AgentClient::connect_named_pipe(pipe).await.map_err(|e| {
+                    AppError::new(
+                        ErrorCode::Authentication,
+                        format!("Failed to connect to Windows OpenSSH agent: {e}"),
+                    )
+                    .with_remediation(
+                        "Start the OpenSSH Authentication Agent service or switch SSH auth to Private Key / Password.",
+                    )
+                })?
+            };
             let identities = agent.request_identities().await.map_err(|e| {
                 AppError::new(
                     ErrorCode::Authentication,
