@@ -973,6 +973,7 @@ fn main() -> Result<()> {
             let mgr_test = manager_for_hooks.clone();
             let br_ref = bridge_for_hooks.clone();
             let mgr_ref = manager_for_hooks.clone();
+            let cat_ref = cat_store_for_hooks.clone();
             let intro_ref = introspector_for_hooks.clone();
             let br_demo = bridge_for_hooks.clone();
             let mgr_demo = manager_for_hooks.clone();
@@ -1149,6 +1150,7 @@ fn main() -> Result<()> {
                                 return;
                             }
                             let ds_is_prod = cfg.env_tag.is_production();
+                            let cat_after = cat_ref.clone();
                             br_ref.spawn_to_gpui(
                                 cx,
                                 move |_| async move {
@@ -1166,14 +1168,31 @@ fn main() -> Result<()> {
                                 },
                                 move |res, cx| {
                                     let payload = match res {
-                                        Ok(0) if ds_is_prod => RefreshResult {
-                                            ds_id,
-                                            ds_name: ds_name.clone(),
-                                            ok: true,
-                                            message: format!(
-                                                "Synced schemas for '{ds_name}' (PROD lazy mode — expand a schema to load tables)"
-                                            ),
-                                        },
+                                        Ok(0) => {
+                                            let (vis, total) = cat_after
+                                                .as_ref()
+                                                .and_then(|c| c.count_schemas(ds_id).ok())
+                                                .unwrap_or((0, 0));
+                                            let message = if vis == 0 && total > 0 {
+                                                format!(
+                                                    "Found {total} schemas for '{ds_name}' — click 0/{total} to select schemas"
+                                                )
+                                            } else if ds_is_prod {
+                                                format!(
+                                                    "Synced schemas for '{ds_name}' (PROD lazy mode — expand a schema to load tables)"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Introspected '{ds_name}': 0 objects cached"
+                                                )
+                                            };
+                                            RefreshResult {
+                                                ds_id,
+                                                ds_name: ds_name.clone(),
+                                                ok: true,
+                                                message,
+                                            }
+                                        }
                                         Ok(count) => RefreshResult {
                                             ds_id,
                                             ds_name: ds_name.clone(),
@@ -1195,7 +1214,7 @@ fn main() -> Result<()> {
                         });
                     hook
                 }),
-                introspect_schema: intro_ref.map(|orch| {
+                introspect_schema: intro_ref.clone().map(|orch| {
                     let mgr_schema = manager_for_hooks.clone();
                     let br_schema = bridge_for_hooks.clone();
                     let hook: rudmes_ui::shell::IntrospectSchemaHook =
@@ -1241,6 +1260,40 @@ fn main() -> Result<()> {
                                         },
                                     };
                                     cx.update(|cx| done(payload, cx));
+                                },
+                            );
+                        });
+                    hook
+                }),
+                discover_schemas: intro_ref.map(|orch| {
+                    let mgr_disc = manager_for_hooks.clone();
+                    let br_disc = bridge_for_hooks.clone();
+                    let hook: rudmes_ui::shell::DiscoverSchemasHook =
+                        Arc::new(move |cfg, done, cx| {
+                            let mgr = mgr_disc.clone();
+                            let orch = orch.clone();
+                            br_disc.spawn_to_gpui(
+                                cx,
+                                move |_| async move {
+                                    let meta_session = mgr
+                                        .open_metadata_session(&cfg)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    let driver =
+                                        mgr.driver(cfg.dialect).map_err(|e| e.to_string())?;
+                                    let res = orch
+                                        .discover_schemas_only(
+                                            &cfg,
+                                            driver.as_ref(),
+                                            meta_session.handle(),
+                                        )
+                                        .await
+                                        .map_err(|e| e.to_string());
+                                    meta_session.close().await;
+                                    res
+                                },
+                                move |res, cx| {
+                                    cx.update(|cx| done(res, cx));
                                 },
                             );
                         });

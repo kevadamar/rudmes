@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use rudmes_core::{AppError, DataSourceId, IntrospectionLevel, ObjectKind, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -407,6 +408,49 @@ impl CatalogStore {
         )
         .map_err(storage_err("set_schema_hidden"))?;
         Ok(())
+    }
+
+    /// Applies an explicit DataGrip-style schema selection in one atomic transaction:
+    /// schemas in `visible_schemas` are marked visible (`hidden = 0`) and all other cached
+    /// schemas for `ds_id` are marked hidden (`hidden = 1`).
+    pub fn set_schemas_visibility(
+        &self,
+        ds_id: DataSourceId,
+        visible_schemas: &HashSet<String>,
+    ) -> Result<()> {
+        let ds = ds_id.to_string();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(storage_err("begin set_schemas_visibility"))?;
+        tx.execute(
+            "UPDATE schemas SET hidden = 1 WHERE data_source_id = ?1",
+            params![ds],
+        )
+        .map_err(storage_err("hide all schemas"))?;
+        if !visible_schemas.is_empty() {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE schemas SET hidden = 0
+                     WHERE data_source_id = ?1 AND schema_name = ?2",
+                )
+                .map_err(storage_err("prepare show schema"))?;
+            for name in visible_schemas {
+                stmt.execute(params![ds, name])
+                    .map_err(storage_err("show schema"))?;
+            }
+        }
+        tx.commit()
+            .map_err(storage_err("commit set_schemas_visibility"))?;
+        Ok(())
+    }
+
+    /// Returns `(visible_count, total_count)` of known schemas for `ds_id`.
+    pub fn count_schemas(&self, ds_id: DataSourceId) -> Result<(usize, usize)> {
+        let schemas = self.list_schemas(ds_id)?;
+        let total = schemas.len();
+        let visible = schemas.iter().filter(|s| !s.hidden).count();
+        Ok((visible, total))
     }
 
     /// Replaces one object's detail (columns, indexes, FKs, DDL) — fragment refresh.

@@ -22,6 +22,7 @@ pub mod phase6_dialogs;
 pub mod quick_doc;
 pub mod results_panel;
 pub mod safety_dialogs;
+pub mod schema_picker;
 pub mod settings_dialog;
 pub mod shell;
 pub mod sql_console;

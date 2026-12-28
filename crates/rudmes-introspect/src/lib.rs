@@ -30,8 +30,13 @@ use tokio::sync::Semaphore;
 /// to keep initial introspection fast and low-impact on huge production schemas.
 pub const AUTO_DOWNGRADE_OBJECT_THRESHOLD: usize = 500;
 
-/// When a server has more than this many visible schemas, `IntrospectionLevel::Auto`
-/// uses 1-query server-wide L1 discovery and lazily loads L2 details on schema expand.
+/// Maximum number of schemas on a non-Production server that default to all-selected
+/// on first connect (DataGrip-style schema selection). Larger servers & Production
+/// servers select only `config.database` (or 0 schemas until chosen in Select Schemas).
+pub const AUTO_SELECT_ALL_SCHEMA_LIMIT: usize = 5;
+
+/// When a user explicitly selects more than this many visible schemas on a non-Production
+/// server, `IntrospectionLevel::Auto` uses 1-query server-wide L1 discovery + lazy L2.
 pub const AUTO_MULTI_SCHEMA_THRESHOLD: usize = 15;
 
 /// Total-object cap per data source after which `IntrospectionLevel::Auto` keeps
@@ -105,12 +110,80 @@ impl IntrospectionOrchestrator {
         self.in_flight.lock().len()
     }
 
-    /// Runs full introspection for `config` into `catalog.db`, applying:
-    /// - Immediate schema persistence right after `list_schemas` (no blank Explorer tree)
+    /// Lightweight metadata-only schema name discovery (`SHOW DATABASES` / `SCHEMATA`, < 5 ms,
+    /// zero table opens). Applies DataGrip-style default visibility on first connect:
+    /// - Small non-PROD servers (`<= 5` schemas): all schemas visible by default.
+    /// - Large multi-schema servers (`> 5` schemas) or ANY `PROD` server: only `config.database`
+    ///   (if set) starts visible; all other schemas start unchecked (`hidden = true`) until
+    ///   the user picks them in `Select Schemas…`.
+    /// - Existing user selections are ALWAYS preserved.
+    pub async fn discover_schemas_only(
+        &self,
+        config: &DataSourceConfig,
+        driver: &dyn DatabaseDriver,
+        session: &dyn SessionHandle,
+    ) -> Result<Vec<CachedSchema>> {
+        let catalog_read = self.catalog.clone();
+        let ds_id = config.id;
+        let existing_schemas: HashMap<String, CachedSchema> =
+            tokio::task::spawn_blocking(move || {
+                catalog_read
+                    .list_schemas(ds_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| (s.schema_name.clone(), s))
+                    .collect()
+            })
+            .await
+            .map_err(|e| AppError::storage(format!("read existing schemas task failed: {e}")))?;
+
+        let introspector = driver.introspector();
+        let schemas = introspector.list_schemas(session).await?;
+
+        let default_db = config
+            .database
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let restrict_defaults =
+            config.env_tag.is_production() || schemas.len() > AUTO_SELECT_ALL_SCHEMA_LIMIT;
+
+        let merged: Vec<CachedSchema> = schemas
+            .iter()
+            .map(|s| {
+                if let Some(prev) = existing_schemas.get(&s.schema_name) {
+                    CachedSchema {
+                        catalog_name: s.catalog_name.clone(),
+                        schema_name: s.schema_name.clone(),
+                        hidden: prev.hidden,
+                        level: prev.level,
+                    }
+                } else {
+                    let hidden = if restrict_defaults {
+                        !default_db.is_some_and(|db| db.eq_ignore_ascii_case(&s.schema_name))
+                    } else {
+                        false
+                    };
+                    CachedSchema {
+                        catalog_name: s.catalog_name.clone(),
+                        schema_name: s.schema_name.clone(),
+                        hidden,
+                        level: IntrospectionLevel::Level1,
+                    }
+                }
+            })
+            .collect();
+
+        self.upsert_schemas_blocking(config.id, merged.clone())
+            .await?;
+        Ok(merged)
+    }
+
+    /// Runs introspection strictly for the user's selected (non-hidden) schemas in `catalog.db`,
+    /// applying:
+    /// - Immediate lightweight `discover_schemas_only` (< 5 ms, zero table opens)
+    /// - DataGrip-style schema selection: hidden/unselected schemas are NEVER queried on target DB
     /// - Per-data-source deduplication & bounded queue concurrency (`Semaphore`)
-    /// - 1-query server-wide L1 discovery on large multi-schema servers (> 15 schemas,
-    ///   or > 5 on Production) with automatic L2 upgrade for the default database and
-    ///   on-demand lazy L2 when the user expands any other schema
     /// - Bulk schema-level metadata reads (`introspect_schema_bulk`, 3 queries/schema)
     /// - Off-runtime `spawn_blocking` batched SQLite WAL writes + O(log N) FTS5 indexing.
     pub async fn introspect_all(
@@ -140,43 +213,36 @@ impl IntrospectionOrchestrator {
             AppError::new(ErrorCode::QueryCancelled, "Introspection queue was closed")
         })?;
 
-        let catalog_read = self.catalog.clone();
-        let ds_id = config.id;
-        let hidden_schemas: HashSet<String> = tokio::task::spawn_blocking(move || {
-            catalog_read
-                .list_schemas(ds_id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| s.hidden)
-                .map(|s| s.schema_name)
-                .collect()
-        })
-        .await
-        .map_err(|e| AppError::storage(format!("read hidden schemas task failed: {e}")))?;
-
+        // Discover & persist schema list immediately (< 5 ms, zero table opens), preserving
+        // user selections and restricting large/PROD servers to `config.database` by default.
+        let initial_schemas = self.discover_schemas_only(config, driver, session).await?;
         let introspector = driver.introspector();
-        let schemas = introspector.list_schemas(session).await?;
 
-        // Persist the schema list IMMEDIATELY so Explorer can expand and display schemas
-        // right away instead of sitting blank while thousands of objects load.
-        let initial_schemas: Vec<CachedSchema> = schemas
+        let hidden_schemas: HashSet<String> = initial_schemas
             .iter()
-            .map(|s| CachedSchema {
-                catalog_name: s.catalog_name.clone(),
-                schema_name: s.schema_name.clone(),
-                hidden: hidden_schemas.contains(&s.schema_name),
-                level: IntrospectionLevel::Level1,
-            })
+            .filter(|s| s.hidden)
+            .map(|s| s.schema_name.clone())
             .collect();
-        self.upsert_schemas_blocking(config.id, initial_schemas.clone())
-            .await?;
+        let visible_schemas: Vec<CachedSchema> = initial_schemas
+            .iter()
+            .filter(|s| !s.hidden)
+            .cloned()
+            .collect();
+        let visible_count = visible_schemas.len();
 
-        let visible_count = initial_schemas.iter().filter(|s| !s.hidden).count();
+        // Zero schemas selected yet (e.g. brand-new large/PROD server with no default DB):
+        // return immediately with 0 table queries — user selects schemas via `Select Schemas…`.
+        if visible_count == 0 {
+            tracing::info!(
+                ds = %config.name,
+                total_schemas = initial_schemas.len(),
+                "discovered schema list only (0 selected — waiting for user schema selection)"
+            );
+            return Ok(0);
+        }
 
-        // Production safety guard: on multi-schema Production servers (> 5 schemas) under
-        // `Auto`, NEVER scan `information_schema.TABLES` across the entire server upfront!
-        // Persist all schema names immediately (< 5ms, zero table opens), introspect ONLY
-        // `config.database` if explicitly configured, and load any other schema lazily on expand.
+        // Production safety guard: if user selected > 5 schemas on a Production server under
+        // `Auto`, introspect ONLY `config.database` upfront and lazy-load others on expand.
         if config.env_tag.is_production()
             && matches!(config.introspection_level, IntrospectionLevel::Auto)
             && visible_count > 5
@@ -187,9 +253,9 @@ impl IntrospectionOrchestrator {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && let Some(matched_schema) = initial_schemas
+                && let Some(matched_schema) = visible_schemas
                     .iter()
-                    .find(|s| !s.hidden && s.schema_name.eq_ignore_ascii_case(default_db))
+                    .find(|s| s.schema_name.eq_ignore_ascii_case(default_db))
             {
                 let objects = introspector
                     .list_objects(
@@ -230,15 +296,17 @@ impl IntrospectionOrchestrator {
             }
             tracing::info!(
                 ds = %config.name,
-                schemas = schemas.len(),
+                visible_schemas = visible_count,
+                total_schemas = initial_schemas.len(),
                 objects = total_objects,
                 "catalog introspection complete (PROD zero-spike lazy-first: schemas only + default db)"
             );
             return Ok(total_objects);
         }
 
+        // Only use server-wide 1-query L1 if user explicitly selected > 15 schemas on non-PROD.
         let use_fast_server_l1 = match config.introspection_level {
-            IntrospectionLevel::Level1 => true,
+            IntrospectionLevel::Level1 => visible_count > AUTO_MULTI_SCHEMA_THRESHOLD,
             IntrospectionLevel::Auto => visible_count > AUTO_MULTI_SCHEMA_THRESHOLD,
             IntrospectionLevel::Level2 | IntrospectionLevel::Level3 => false,
         };
@@ -252,8 +320,6 @@ impl IntrospectionOrchestrator {
                 .collect();
             let total_objects = visible_objects.len() as u64;
 
-            // Count objects per schema so we know whether the default database is small enough
-            // for an immediate L2 upgrade.
             let mut per_schema_counts: HashMap<String, Vec<rudmes_driver::ObjectSummary>> =
                 HashMap::new();
             let default_db = config
@@ -276,15 +342,12 @@ impl IntrospectionOrchestrator {
                 }
             }
 
-            // Write L1 objects in smooth WAL chunks off the async executor.
             for chunk in visible_objects.chunks(CATALOG_WRITE_CHUNK_SIZE) {
                 self.upsert_l1_chunk_blocking(config.id, chunk.to_vec())
                     .await?;
                 tokio::task::yield_now().await;
             }
 
-            // If Auto and the configured default database exists with <= 500 tables,
-            // upgrade that one active schema to L2 so autocomplete has columns immediately.
             if let Some((active_schema, active_objs)) = per_schema_counts.into_iter().next()
                 && !active_objs.is_empty()
                 && active_objs.len() <= AUTO_DOWNGRADE_OBJECT_THRESHOLD
@@ -298,7 +361,7 @@ impl IntrospectionOrchestrator {
                     IntrospectionLevel::Level2,
                 )
                 .await?;
-                let upgraded_catalog = schemas
+                let upgraded_catalog = initial_schemas
                     .iter()
                     .find(|s| s.schema_name == active_schema)
                     .map(|s| s.catalog_name.clone())
@@ -318,7 +381,8 @@ impl IntrospectionOrchestrator {
             self.refresh_virtual_relations_blocking(config.id).await?;
             tracing::info!(
                 ds = %config.name,
-                schemas = schemas.len(),
+                visible_schemas = visible_count,
+                total_schemas = initial_schemas.len(),
                 objects = total_objects,
                 "catalog introspection complete (1-query fast L1 + lazy L2)"
             );
@@ -326,20 +390,9 @@ impl IntrospectionOrchestrator {
         }
 
         let mut total_objects = 0u64;
-        let mut cached_schemas = Vec::with_capacity(schemas.len());
+        let mut cached_schemas = Vec::with_capacity(visible_schemas.len());
 
-        for (schema_ix, schema) in schemas.iter().enumerate() {
-            // Respect user-hidden schemas: keep metadata stub without hitting the target DB.
-            if hidden_schemas.contains(&schema.schema_name) {
-                cached_schemas.push(CachedSchema {
-                    catalog_name: schema.catalog_name.clone(),
-                    schema_name: schema.schema_name.clone(),
-                    hidden: true,
-                    level: IntrospectionLevel::Level1,
-                });
-                continue;
-            }
-
+        for (schema_ix, schema) in visible_schemas.iter().enumerate() {
             if schema_ix > 0 {
                 // Cooperative yield keeps local UI/runtime responsive; gentle 15ms pacing on
                 // Production environments prevents bursting target DB metadata caches.
@@ -400,9 +453,10 @@ impl IntrospectionOrchestrator {
         self.refresh_virtual_relations_blocking(config.id).await?;
         tracing::info!(
             ds = %config.name,
-            schemas = schemas.len(),
+            visible_schemas = visible_count,
+            total_schemas = initial_schemas.len(),
             objects = total_objects,
-            "catalog introspection complete (bulk batched)"
+            "catalog introspection complete (selected schemas bulk batched)"
         );
         Ok(total_objects)
     }
@@ -1389,30 +1443,33 @@ mod tests {
         let mut cfg = DataSourceConfig::new("Multi Tenant Dev", DialectId::MySql);
         cfg.database = Some("tenant_00".into());
 
+        // First sync on a 20-schema server defaults to ONLY `config.database` (`tenant_00`)
+        // visible — zero full-server `list_all_objects_l1` scan!
         let count = orch.introspect_all(&cfg, &driver, &session).await.unwrap();
-        assert_eq!(count, 100);
-        assert_eq!(all_l1_calls.load(Ordering::SeqCst), 1);
-        // Only the configured default schema (`tenant_00`) is eagerly upgraded to L2.
+        assert_eq!(count, 5);
+        assert_eq!(all_l1_calls.load(Ordering::SeqCst), 0);
         assert_eq!(bulk_calls.load(Ordering::SeqCst), 1);
 
         let schemas = catalog.list_schemas(cfg.id).unwrap();
         assert_eq!(schemas.len(), 20);
-        assert_eq!(
-            schemas
-                .iter()
-                .find(|s| s.schema_name == "tenant_00")
-                .unwrap()
-                .level,
-            IntrospectionLevel::Level2
-        );
-        assert_eq!(
-            schemas
-                .iter()
-                .find(|s| s.schema_name == "tenant_05")
-                .unwrap()
-                .level,
-            IntrospectionLevel::Level1
-        );
+        let t0 = schemas
+            .iter()
+            .find(|s| s.schema_name == "tenant_00")
+            .unwrap();
+        assert!(!t0.hidden);
+        assert_eq!(t0.level, IntrospectionLevel::Level2);
+        let t5 = schemas
+            .iter()
+            .find(|s| s.schema_name == "tenant_05")
+            .unwrap();
+        assert!(t5.hidden);
+
+        // User explicitly selects ALL 20 schemas -> switches to 1-query fast L1 + lazy L2!
+        let all_names: HashSet<String> = schemas.iter().map(|s| s.schema_name.clone()).collect();
+        catalog.set_schemas_visibility(cfg.id, &all_names).unwrap();
+        let all_count = orch.introspect_all(&cfg, &driver, &session).await.unwrap();
+        assert_eq!(all_count, 100);
+        assert_eq!(all_l1_calls.load(Ordering::SeqCst), 1);
 
         // Expanding `tenant_05` triggers lazy L2 upgrade cleanly.
         let upgraded = orch
@@ -1420,7 +1477,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(upgraded, 5);
-        assert_eq!(bulk_calls.load(Ordering::SeqCst), 2);
         let schemas_after = catalog.list_schemas(cfg.id).unwrap();
         assert_eq!(
             schemas_after
@@ -1431,8 +1487,8 @@ mod tests {
             IntrospectionLevel::Level2
         );
 
-        // Production multi-schema server under Auto must NEVER call `list_all_objects_l1`
-        // (zero full-server `information_schema.TABLES` scan on PROD).
+        // Production multi-schema server with no default DB starts with 0 selected schemas
+        // and runs ZERO table queries (`list_all_objects_l1` = 0, `bulk_calls` unchanged).
         let mut prod_cfg = DataSourceConfig::new("POSLite PROD", DialectId::MySql);
         prod_cfg.env_tag = rudmes_core::EnvironmentTag::Production;
         prod_cfg.database = None;
@@ -1445,6 +1501,21 @@ mod tests {
         assert_eq!(prod_count, 0);
         assert_eq!(all_l1_calls.load(Ordering::SeqCst), l1_before);
         assert_eq!(bulk_calls.load(Ordering::SeqCst), bulk_before);
-        assert_eq!(catalog.list_schemas(prod_cfg.id).unwrap().len(), 20);
+        let prod_schemas = catalog.list_schemas(prod_cfg.id).unwrap();
+        assert_eq!(prod_schemas.len(), 20);
+        assert!(prod_schemas.iter().all(|s| s.hidden));
+
+        // User picks ONLY 2 schemas on PROD -> introspects strictly those 2 schemas!
+        let picked: HashSet<String> = ["tenant_01".into(), "tenant_02".into()].into();
+        catalog
+            .set_schemas_visibility(prod_cfg.id, &picked)
+            .unwrap();
+        let picked_count = orch
+            .introspect_all(&prod_cfg, &driver, &session)
+            .await
+            .unwrap();
+        assert_eq!(picked_count, 10);
+        assert_eq!(all_l1_calls.load(Ordering::SeqCst), l1_before);
+        assert_eq!(bulk_calls.load(Ordering::SeqCst), bulk_before + 2);
     }
 }

@@ -338,6 +338,31 @@ impl ConnectionManager {
         };
 
         let _ = handle.set_read_only(true).await;
+        // Apply strict server-side circuit-breaker timeouts on ephemeral metadata sessions so
+        // introspection can NEVER hang, hold MVCC snapshots, or block Production DDL locks.
+        match config.dialect {
+            DialectId::MySql | DialectId::MariaDb | DialectId::TiDb | DialectId::SingleStore => {
+                let _ = handle
+                    .execute("SET SESSION MAX_EXECUTION_TIME = 15000", &[])
+                    .await;
+                let _ = handle
+                    .execute(
+                        "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+                        &[],
+                    )
+                    .await;
+            }
+            DialectId::PostgreSql
+            | DialectId::CockroachDb
+            | DialectId::Greenplum
+            | DialectId::Redshift => {
+                let _ = handle
+                    .execute("SET SESSION statement_timeout = '15s'", &[])
+                    .await;
+                let _ = handle.execute("SET SESSION lock_timeout = '3s'", &[]).await;
+            }
+            _ => {}
+        }
         Ok(EphemeralSession {
             handle,
             tunnel,

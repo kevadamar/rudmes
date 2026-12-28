@@ -36,8 +36,15 @@ pub enum ExplorerRow {
         depth: usize,
         expanded: bool,
         object_count: u64,
+        visible_schemas: usize,
+        total_schemas: usize,
         connected: bool,
         introspecting: bool,
+    },
+    EmptySchemasHint {
+        config: Box<DataSourceConfig>,
+        total_schemas: usize,
+        depth: usize,
     },
     Schema {
         ds_id: DataSourceId,
@@ -68,11 +75,13 @@ pub type GenerateSelectCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
 pub type ModifyTableCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
 pub type IsConnectedCb = Arc<dyn Fn(DataSourceId) -> bool + Send + Sync>;
 pub type ExpandSchemaCb = Rc<dyn Fn(DataSourceConfig, String, &mut App)>;
+pub type SelectSchemasCb = Rc<dyn Fn(DataSourceConfig, &mut Window, &mut App)>;
 
 /// Callback bundle wired by [`crate::WorkspaceShell`] for Explorer actions.
 #[derive(Clone, Default)]
 pub struct ExplorerCallbacks {
     pub on_refresh_ds: Option<RefreshDsCb>,
+    pub on_select_schemas: Option<SelectSchemasCb>,
     pub on_edit_ds: Option<EditDsCb>,
     pub on_delete_ds: Option<DeleteDsCb>,
     pub on_disconnect_ds: Option<DisconnectDsCb>,
@@ -280,6 +289,11 @@ impl ExplorerPanel {
                     .as_ref()
                     .and_then(|c| c.count_objects(ds_id).ok())
                     .unwrap_or(0);
+                let (visible_schemas, total_schemas) = self
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.count_schemas(ds_id).ok())
+                    .unwrap_or((0, 0));
                 let connected = self
                     .callbacks
                     .is_connected
@@ -298,6 +312,8 @@ impl ExplorerPanel {
                     depth: base_depth,
                     expanded,
                     object_count,
+                    visible_schemas,
+                    total_schemas,
                     connected,
                     introspecting,
                 });
@@ -309,6 +325,21 @@ impl ExplorerPanel {
                     continue;
                 };
                 let schemas = catalog.list_schemas(ds_id).unwrap_or_default();
+
+                // When expanded with 0 visible schemas (DataGrip-style schema selection),
+                // show a friendly clickable prompt to pick schemas instead of an empty void.
+                if regex.is_none()
+                    && !self.show_hidden_schemas
+                    && visible_schemas == 0
+                    && total_schemas > 0
+                {
+                    out.push(ExplorerRow::EmptySchemasHint {
+                        config: Box::new(cfg.clone()),
+                        total_schemas,
+                        depth: base_depth + 1,
+                    });
+                    continue;
+                }
 
                 // When filtering, issue ONE bounded query per data source instead of N
                 // per-schema SQLite queries on every keystroke.
@@ -557,6 +588,8 @@ impl ExplorerPanel {
                 depth,
                 expanded,
                 object_count,
+                visible_schemas,
+                total_schemas,
                 connected,
                 introspecting,
             } => {
@@ -578,9 +611,12 @@ impl ExplorerPanel {
                 });
                 let show_badge = !matches!(config.env_tag, EnvironmentTag::Local);
                 let cfg_refresh = (*config).clone();
+                let cfg_schemas = (*config).clone();
                 let cfg_edit = (*config).clone();
                 let cfg_menu = (*config).clone();
                 let on_refresh = self.callbacks.on_refresh_ds.clone();
+                let on_select_schemas = self.callbacks.on_select_schemas.clone();
+                let on_select_schemas_m = on_select_schemas.clone();
                 let on_edit = self.callbacks.on_edit_ds.clone();
                 let on_delete = self.callbacks.on_delete_ds.clone();
                 let on_disconnect = self.callbacks.on_disconnect_ds.clone();
@@ -605,9 +641,11 @@ impl ExplorerPanel {
                     }))
                     .context_menu(move |menu, _, _| {
                         let cfg_con = cfg_menu.clone();
+                        let cfg_sc = cfg_menu.clone();
                         let cfg_ref = cfg_menu.clone();
                         let cfg_ed = cfg_menu.clone();
                         let cb_con = on_new_console.clone();
+                        let cb_sc = on_select_schemas_m.clone();
                         let cb_ref = on_refresh_m.clone();
                         let cb_ed = on_edit_m.clone();
                         let cb_disc = on_disconnect.clone();
@@ -624,7 +662,22 @@ impl ExplorerPanel {
                                     }),
                             )
                             .item(
-                                PopupMenuItem::new("Refresh Catalog")
+                                PopupMenuItem::new(if total_schemas > 0 {
+                                    format!(
+                                        "Select Schemas… ({visible_schemas} of {total_schemas})"
+                                    )
+                                } else {
+                                    "Select Schemas…".to_string()
+                                })
+                                .icon(Icon::empty().path("icons/layout-dashboard.svg"))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &cb_sc {
+                                        cb(cfg_sc.clone(), window, cx);
+                                    }
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Refresh Selected Schemas")
                                     .icon(Icon::empty().path("icons/refresh-cw.svg"))
                                     .on_click(move |_, window, cx| {
                                         if let Some(cb) = &cb_ref {
@@ -718,7 +771,24 @@ impl ExplorerPanel {
                                         .child("Syncing…"),
                                 )
                             })
-                            .when(object_count > 0, |this| {
+                            .when(total_schemas > 0, |this| {
+                                let cb_sc = on_select_schemas.clone();
+                                let cfg_sc = cfg_schemas.clone();
+                                this.child(
+                                    Button::new(SharedString::from(format!("exp-schemas-{ix}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(format!("{visible_schemas}/{total_schemas}"))
+                                        .tooltip("Select Schemas to display & introspect")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(cb) = &cb_sc {
+                                                cb(cfg_sc.clone(), window, cx);
+                                            }
+                                        }),
+                                )
+                            })
+                            .when(object_count > 0 && total_schemas == 0, |this| {
                                 this.child(
                                     div()
                                         .text_xs()
@@ -767,6 +837,45 @@ impl ExplorerPanel {
                                         }
                                     }),
                             ),
+                    )
+                    .into_any_element()
+            }
+            ExplorerRow::EmptySchemasHint {
+                config,
+                total_schemas,
+                depth,
+            } => {
+                let cfg_pick = (*config).clone();
+                let on_pick = self.callbacks.on_select_schemas.clone();
+                h_flex()
+                    .id(SharedString::from(format!("exp-empty-sc-{ix}")))
+                    .h(px(26.0))
+                    .w_full()
+                    .pl(px(8.0 + (depth as f32) * 14.0))
+                    .pr_2()
+                    .gap_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover_bg))
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &on_pick {
+                            cb(cfg_pick.clone(), window, cx);
+                        }
+                    })
+                    .child(
+                        Icon::empty()
+                            .path("icons/layout-dashboard.svg")
+                            .xsmall()
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.primary)
+                            .truncate()
+                            .child(format!(
+                                "0 of {total_schemas} schemas selected — Click to choose…"
+                            )),
                     )
                     .into_any_element()
             }

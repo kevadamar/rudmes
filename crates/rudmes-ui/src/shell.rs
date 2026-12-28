@@ -38,6 +38,7 @@ use crate::results_panel::{ResultTab, ResultsPanel};
 use crate::safety_dialogs::{
     QuitChoice, open_destructive_confirm_dialog, open_quit_confirm_dialog,
 };
+use crate::schema_picker::{FetchSchemasCb, open_schema_picker_dialog};
 use crate::settings_dialog::{
     AiSettingsConfig, AiSettingsSaveRequest, CopilotAuthCallbacks, SettingsTab,
     open_settings_dialog,
@@ -125,6 +126,13 @@ pub type RefreshDataSourceHook =
 pub type IntrospectSchemaHook = Arc<
     dyn Fn(DataSourceConfig, String, Box<dyn FnOnce(RefreshResult, &mut App) + 'static>, &mut App),
 >;
+pub type DiscoverSchemasHook = Arc<
+    dyn Fn(
+        DataSourceConfig,
+        Box<dyn FnOnce(Result<Vec<rudmes_storage::CachedSchema>, String>, &mut App) + 'static>,
+        &mut App,
+    ),
+>;
 pub type SeedDemoDbHook =
     Arc<dyn Fn(Box<dyn FnOnce(Result<DataSourceConfig, String>, &mut App) + 'static>, &mut App)>;
 pub type ExecuteSqlHook = Arc<
@@ -193,6 +201,7 @@ pub struct ShellHooks {
     pub test_connection: TestConnectionHook,
     pub refresh_datasource: Option<RefreshDataSourceHook>,
     pub introspect_schema: Option<IntrospectSchemaHook>,
+    pub discover_schemas: Option<DiscoverSchemasHook>,
     pub seed_demo_db: Option<SeedDemoDbHook>,
     pub execute_sql: Option<ExecuteSqlHook>,
     pub fetch_store: Option<FetchStoreHook>,
@@ -243,6 +252,7 @@ impl Default for ShellHooks {
             }),
             refresh_datasource: None,
             introspect_schema: None,
+            discover_schemas: None,
             seed_demo_db: None,
             execute_sql: None,
             fetch_store: None,
@@ -341,6 +351,17 @@ impl WorkspaceShell {
                     let weak = weak.clone();
                     cx.defer(move |cx| {
                         let _ = weak.update(cx, |this, cx| this.trigger_refresh(cfg, cx));
+                    });
+                }
+            })),
+            on_select_schemas: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |cfg, window, cx| {
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_schema_picker(cfg, window, cx);
+                        });
                     });
                 }
             })),
@@ -1424,6 +1445,63 @@ impl WorkspaceShell {
             let ds = self.default_datasource();
             let _ = self.open_console_tab(None, "console.sql".into(), sql, ds, None, window, cx);
         }
+    }
+
+    fn open_schema_picker(
+        &mut self,
+        cfg: DataSourceConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let catalog = self.hooks.catalog_store.clone();
+        let on_fetch: Option<FetchSchemasCb> = self.hooks.discover_schemas.clone().map(|hook| {
+            let cb: FetchSchemasCb = Rc::new(move |ds_cfg, done, cx| {
+                hook(ds_cfg, done, cx);
+            });
+            cb
+        });
+        let weak = cx.weak_entity();
+        let cfg_apply = cfg.clone();
+        open_schema_picker_dialog(
+            cfg,
+            catalog,
+            on_fetch,
+            Rc::new(move |selected, and_refresh, _w, cx| {
+                let weak = weak.clone();
+                let cfg_done = cfg_apply.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(cat) = &this.hooks.catalog_store {
+                            match cat.set_schemas_visibility(cfg_done.id, &selected) {
+                                Ok(()) => {
+                                    this.explorer.update(cx, |e, cx| e.reload_catalog(cx));
+                                    this.set_notice(
+                                        format!(
+                                            "Selected {} schema(s) for '{}'",
+                                            selected.len(),
+                                            cfg_done.name
+                                        ),
+                                        cx,
+                                    );
+                                    if and_refresh {
+                                        this.trigger_refresh(cfg_done, cx);
+                                    }
+                                }
+                                Err(err) => {
+                                    this.push_log(
+                                        OutputLevel::Error,
+                                        format!("Failed to save schema selection: {err}"),
+                                    );
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    });
+                });
+            }),
+            window,
+            cx,
+        );
     }
 
     fn trigger_lazy_schema_introspect(
