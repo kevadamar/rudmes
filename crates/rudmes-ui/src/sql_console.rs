@@ -21,6 +21,7 @@ use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_component::input::{
     CompletionProvider, Editor, EditorState, Enter as EditorEnter, InputEvent, Position, Rope,
 };
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::theme::ActiveTheme as _;
 use gpui_component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use lsp_types::{
@@ -217,6 +218,7 @@ pub type CancelDsCb = Rc<dyn Fn(DataSourceId, &mut App)>;
 pub type TxActionCb = Rc<dyn Fn(DataSourceConfig, &mut App)>;
 pub type BookmarkLineCb = Rc<dyn Fn(String, Option<DataSourceId>, u32, &mut App)>;
 pub type CycleDsCb = Rc<dyn Fn(Option<DataSourceId>) -> Option<DataSourceConfig>>;
+pub type ListDsCb = Rc<dyn Fn() -> Vec<DataSourceConfig>>;
 pub type ExplainSqlCb = Rc<dyn Fn(String, Option<DataSourceConfig>, bool, &mut Window, &mut App)>;
 pub type AnalyzeSqlCb = Rc<dyn Fn(String, String, Option<DataSourceConfig>, &mut App)>;
 pub type ConsolePopupCb =
@@ -233,6 +235,7 @@ pub struct ConsoleCallbacks {
     pub on_rollback: Option<TxActionCb>,
     pub on_bookmark: Option<BookmarkLineCb>,
     pub on_cycle_ds: Option<CycleDsCb>,
+    pub on_list_ds: Option<ListDsCb>,
     pub on_explain: Option<ExplainSqlCb>,
     pub on_analyze: Option<AnalyzeSqlCb>,
     pub on_complete: Option<ConsolePopupCb>,
@@ -263,6 +266,7 @@ pub struct SqlConsolePanel {
     use_parameters: bool,
     ghost: crate::ai_overlay::GhostTextState,
     state_store: Option<StateStore>,
+    catalog_store: Option<CatalogStore>,
     save_gen: Arc<AtomicU64>,
     callbacks: ConsoleCallbacks,
     last_editor_sig: (std::ops::Range<usize>, usize, usize),
@@ -303,7 +307,7 @@ impl SqlConsolePanel {
         let provider = Rc::new(SqlCompletionProvider {
             tab_id: tab_id.clone(),
             data_source: ds_shared.clone(),
-            catalog: catalog_store,
+            catalog: catalog_store.clone(),
             ai_settings,
             inline_hook: inline_completion,
         });
@@ -387,6 +391,7 @@ impl SqlConsolePanel {
             use_parameters: true,
             ghost: crate::ai_overlay::GhostTextState::default(),
             state_store,
+            catalog_store,
             save_gen,
             callbacks,
             last_editor_sig: init_sig,
@@ -455,6 +460,12 @@ impl SqlConsolePanel {
         });
         *self.ds_shared.write() = ds.clone();
         self.data_source = ds;
+        cx.notify();
+    }
+
+    /// Switches the displayed active schema / database badge for this console tab.
+    pub fn set_active_schema(&mut self, schema: String, cx: &mut Context<Self>) {
+        self.active_schema = Some(schema);
         cx.notify();
     }
 
@@ -862,8 +873,12 @@ impl Render for SqlConsolePanel {
             None => ("No Data Source".to_string(), None),
         };
 
+        let on_list_ds = self.callbacks.on_list_ds.clone();
         let on_cycle = self.callbacks.on_cycle_ds.clone();
         let cur_ds_id = self.data_source.as_ref().map(|d| d.id);
+        let cur_schema = self.active_schema.clone();
+        let cat_for_menu = self.catalog_store.clone();
+        let weak_console = cx.weak_entity();
         let on_cancel = self.callbacks.on_cancel.clone();
         let on_commit = self.callbacks.on_commit.clone();
         let on_rollback = self.callbacks.on_rollback.clone();
@@ -1086,14 +1101,82 @@ impl Render for SqlConsolePanel {
                             .border_1()
                             .border_color(brutal_ink(is_dark))
                             .icon(Icon::empty().path("icons/hard-drive.svg"))
-                            .label(ds_label)
-                            .tooltip("Click to switch target Data Source")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(cb) = &on_cycle {
-                                    let next = cb(cur_ds_id);
-                                    this.set_data_source(next, cx);
+                            .label(format!("{ds_label} ▾"))
+                            .tooltip("Select target Data Source or Schema")
+                            .dropdown_menu(move |mut menu, _, _| {
+                                menu = menu.scrollable(true).max_h(px(360.0));
+                                let sources =
+                                    on_list_ds.as_ref().map(|cb| cb()).unwrap_or_else(|| {
+                                        on_cycle
+                                            .as_ref()
+                                            .and_then(|c| c(cur_ds_id))
+                                            .into_iter()
+                                            .collect()
+                                    });
+
+                                menu = menu.label("Target Data Source");
+                                if sources.is_empty() {
+                                    menu = menu.item(
+                                        PopupMenuItem::new("No Data Sources — press ⌘N to connect")
+                                            .disabled(true),
+                                    );
+                                } else {
+                                    for ds in sources {
+                                        let is_selected = Some(ds.id) == cur_ds_id;
+                                        let label = format!(
+                                            "[{}] {} ({})",
+                                            ds.env_tag.label(),
+                                            ds.name,
+                                            ds.dialect.display_name()
+                                        );
+                                        let w = weak_console.clone();
+                                        let ds_pick = ds.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(label)
+                                                .checked(is_selected)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = w.update(cx, |this, cx| {
+                                                        this.set_data_source(
+                                                            Some(ds_pick.clone()),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
+                                    }
                                 }
-                            })),
+
+                                if let (Some(ds_id), Some(cat)) = (cur_ds_id, &cat_for_menu)
+                                    && let Ok(schemas) = cat.list_schemas(ds_id)
+                                {
+                                    let visible: Vec<_> =
+                                        schemas.into_iter().filter(|s| !s.hidden).collect();
+                                    if !visible.is_empty() {
+                                        menu = menu.separator().label("Schema / Database");
+                                        for s in visible {
+                                            let is_cur = cur_schema
+                                                .as_deref()
+                                                .is_some_and(|cur| cur == s.schema_name);
+                                            let schema_name = s.schema_name.clone();
+                                            let w = weak_console.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(schema_name.clone())
+                                                    .checked(is_cur)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = w.update(cx, |this, cx| {
+                                                            this.set_active_schema(
+                                                                schema_name.clone(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                    }
+                                }
+
+                                menu
+                            }),
                     )
                     .child(
                         Button::new(SharedString::from(format!("con-fmt-{}", self.tab_id)))

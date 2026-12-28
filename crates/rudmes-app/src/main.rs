@@ -1128,6 +1128,22 @@ fn main() -> Result<()> {
                             let orch = orch.clone();
                             let ds_id = cfg.id;
                             let ds_name = cfg.name.clone();
+                            if orch.is_in_flight(ds_id) {
+                                cx.defer(move |cx| {
+                                    done(
+                                        RefreshResult {
+                                            ds_id,
+                                            ds_name: ds_name.clone(),
+                                            ok: true,
+                                            message: format!(
+                                                "Introspection already running for '{ds_name}'"
+                                            ),
+                                        },
+                                        cx,
+                                    );
+                                });
+                                return;
+                            }
                             br_ref.spawn_to_gpui(
                                 cx,
                                 move |_| async move {

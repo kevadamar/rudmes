@@ -698,6 +698,235 @@ impl CatalogIntrospector for MySqlIntrospector {
             ddl_source,
         })
     }
+
+    async fn introspect_schema_bulk(
+        &self,
+        session: &dyn SessionHandle,
+        schema: &str,
+        objects: &[ObjectSummary],
+        level: IntrospectionLevel,
+    ) -> Result<Option<Vec<TableDetailInfo>>> {
+        if objects.is_empty() || matches!(level, IntrospectionLevel::Level1) {
+            return Ok(Some(
+                objects
+                    .iter()
+                    .cloned()
+                    .map(|summary| TableDetailInfo {
+                        summary,
+                        columns: Vec::new(),
+                        indexes: Vec::new(),
+                        foreign_keys: Vec::new(),
+                        ddl_source: None,
+                    })
+                    .collect(),
+            ));
+        }
+
+        use std::collections::{BTreeMap, HashMap};
+
+        let mut cols_by_table: HashMap<String, Vec<CachedColumn>> = HashMap::new();
+        let col_res = session
+            .execute(
+                "SELECT TABLE_NAME, ORDINAL_POSITION, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE,
+                        COLUMN_KEY, COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT
+                 FROM information_schema.COLUMNS
+                 WHERE TABLE_SCHEMA = ?
+                 ORDER BY TABLE_NAME, ORDINAL_POSITION",
+                &[SqlValue::Text(schema.to_string())],
+            )
+            .await?;
+        for r in col_res.rows {
+            let tbl = r
+                .first()
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let extra = r
+                .get(7)
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            cols_by_table.entry(tbl).or_default().push(CachedColumn {
+                ordinal: r
+                    .get(1)
+                    .and_then(|v| match v {
+                        SqlValue::I64(n) => Some(*n as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0),
+                name: r
+                    .get(2)
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default(),
+                data_type: r
+                    .get(3)
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default(),
+                nullable: r.get(4).map(SqlValue::to_display_string).as_deref() == Some("YES"),
+                primary_key: r.get(5).map(SqlValue::to_display_string).as_deref() == Some("PRI"),
+                default_expr: r
+                    .get(6)
+                    .filter(|v| !v.is_null())
+                    .map(SqlValue::to_display_string),
+                is_generated: extra.to_ascii_uppercase().contains("GENERATED"),
+                comment: r
+                    .get(8)
+                    .filter(|v| !v.is_null())
+                    .map(SqlValue::to_display_string)
+                    .filter(|s| !s.is_empty()),
+            });
+        }
+
+        // Group index columns in Rust to avoid MySQL `GROUP_CONCAT` length caps and temp-table sorts.
+        let mut idx_groups: HashMap<String, BTreeMap<String, (bool, Vec<String>)>> = HashMap::new();
+        let idx_res = session
+            .execute(
+                "SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME, NON_UNIQUE
+                 FROM information_schema.STATISTICS
+                 WHERE TABLE_SCHEMA = ?
+                 ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+                &[SqlValue::Text(schema.to_string())],
+            )
+            .await?;
+        for r in idx_res.rows {
+            let tbl = r
+                .first()
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let iname = r
+                .get(1)
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let col = r
+                .get(2)
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let is_unique = r
+                .get(3)
+                .and_then(|v| match v {
+                    SqlValue::I64(n) => Some(*n == 0),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            let entry = idx_groups
+                .entry(tbl)
+                .or_default()
+                .entry(iname)
+                .or_insert_with(|| (is_unique, Vec::new()));
+            if !col.is_empty() {
+                entry.1.push(col);
+            }
+        }
+
+        // Group composite foreign keys cleanly per (table, constraint_name).
+        let mut fk_groups: HashMap<String, BTreeMap<String, CachedForeignKey>> = HashMap::new();
+        let fk_res = session
+            .execute(
+                "SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA,
+                        REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+                 FROM information_schema.KEY_COLUMN_USAGE
+                 WHERE TABLE_SCHEMA = ?
+                   AND REFERENCED_TABLE_NAME IS NOT NULL
+                 ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+                &[SqlValue::Text(schema.to_string())],
+            )
+            .await?;
+        for r in fk_res.rows {
+            let tbl = r
+                .first()
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let cname = r
+                .get(1)
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let from_col = r
+                .get(2)
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let to_schema = r
+                .get(3)
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let to_table = r
+                .get(4)
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let to_col = r
+                .get(5)
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let fk = fk_groups
+                .entry(tbl)
+                .or_default()
+                .entry(cname.clone())
+                .or_insert_with(|| CachedForeignKey {
+                    constraint_name: cname,
+                    from_columns: Vec::new(),
+                    to_schema,
+                    to_table,
+                    to_columns: Vec::new(),
+                    on_update: None,
+                    on_delete: None,
+                    is_virtual: false,
+                });
+            if !from_col.is_empty() {
+                fk.from_columns.push(from_col);
+            }
+            if !to_col.is_empty() {
+                fk.to_columns.push(to_col);
+            }
+        }
+
+        let mut out = Vec::with_capacity(objects.len());
+        for obj in objects {
+            let columns = cols_by_table.remove(&obj.name).unwrap_or_default();
+            let indexes = idx_groups
+                .remove(&obj.name)
+                .map(|m| {
+                    m.into_iter()
+                        .map(|(iname, (is_unique, columns))| CachedIndex {
+                            is_primary: iname == "PRIMARY",
+                            is_unique,
+                            name: iname,
+                            columns,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let foreign_keys = fk_groups
+                .remove(&obj.name)
+                .map(|m| m.into_values().collect())
+                .unwrap_or_default();
+
+            let mut ddl_source = None;
+            if matches!(level, IntrospectionLevel::Level3)
+                && matches!(obj.kind, ObjectKind::Table | ObjectKind::View)
+            {
+                let qs = quote_ident(DialectId::MySql, schema);
+                let qt = quote_ident(DialectId::MySql, &obj.name);
+                let stmt = if obj.kind == ObjectKind::View {
+                    format!("SHOW CREATE VIEW {qs}.{qt}")
+                } else {
+                    format!("SHOW CREATE TABLE {qs}.{qt}")
+                };
+                if let Ok(res) = session.execute(&stmt, &[]).await {
+                    ddl_source = res
+                        .rows
+                        .first()
+                        .and_then(|r| r.get(1))
+                        .map(SqlValue::to_display_string);
+                }
+            }
+
+            out.push(TableDetailInfo {
+                summary: obj.clone(),
+                columns,
+                indexes,
+                foreign_keys,
+                ddl_source,
+            });
+        }
+        Ok(Some(out))
+    }
 }
 
 #[derive(Debug, Default)]

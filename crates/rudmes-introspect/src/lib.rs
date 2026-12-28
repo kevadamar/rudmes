@@ -16,42 +16,140 @@ pub use full_text_search::{
     terminate_query_sql,
 };
 
-use rudmes_core::{DataSourceConfig, IntrospectionLevel, ObjectKind, Result};
+use parking_lot::Mutex;
+use rudmes_core::{
+    AppError, DataSourceConfig, DataSourceId, ErrorCode, IntrospectionLevel, ObjectKind, Result,
+};
 use rudmes_driver::{DatabaseDriver, SessionHandle};
 use rudmes_storage::{CachedSchema, CatalogStore, ObjectDetailRecord, VirtualRelation};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 
-/// Threshold at which `IntrospectionLevel::Auto` steps down from L3 to L1
-/// to keep initial introspection fast on huge production schemas.
+/// Threshold at which `IntrospectionLevel::Auto` steps down from L2 to L1
+/// to keep initial introspection fast and low-impact on huge production schemas.
 pub const AUTO_DOWNGRADE_OBJECT_THRESHOLD: usize = 500;
 
-/// Coordinates 3-level introspection into the disk-backed [`CatalogStore`].
+/// Maximum number of data sources introspected simultaneously in the background queue.
+pub const DEFAULT_MAX_CONCURRENT_INTROSPECTIONS: usize = 2;
+
+/// Coordinates bounded, deduplicated, bulk 3-level introspection into [`CatalogStore`].
 #[derive(Debug, Clone)]
 pub struct IntrospectionOrchestrator {
     catalog: CatalogStore,
+    queue_semaphore: Arc<Semaphore>,
+    in_flight: Arc<Mutex<HashSet<DataSourceId>>>,
+}
+
+struct InFlightGuard {
+    ds_id: DataSourceId,
+    in_flight: Arc<Mutex<HashSet<DataSourceId>>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.lock().remove(&self.ds_id);
+    }
 }
 
 impl IntrospectionOrchestrator {
     #[must_use]
     pub fn new(catalog: CatalogStore) -> Self {
-        Self { catalog }
+        Self::with_max_concurrency(catalog, DEFAULT_MAX_CONCURRENT_INTROSPECTIONS)
     }
 
-    /// Runs full introspection for `config` into `catalog.db`, applying `Auto`
-    /// depth scaling and virtual FK detection afterwards.
+    /// Creates an orchestrator with a custom bounded concurrency limit for queued
+    /// multi-data-source introspection runs.
+    #[must_use]
+    pub fn with_max_concurrency(catalog: CatalogStore, max_concurrent: usize) -> Self {
+        Self {
+            catalog,
+            queue_semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    /// Returns `true` if `ds_id` is currently queued or running introspection.
+    #[must_use]
+    pub fn is_in_flight(&self, ds_id: DataSourceId) -> bool {
+        self.in_flight.lock().contains(&ds_id)
+    }
+
+    /// Returns how many data sources are currently queued or actively introspecting.
+    #[must_use]
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.lock().len()
+    }
+
+    /// Runs full introspection for `config` into `catalog.db`, applying:
+    /// - Per-data-source deduplication (never overlaps two refreshes on the same DB)
+    /// - Bounded queue concurrency (`Semaphore`) across multiple data sources
+    /// - Bulk schema-level metadata reads (`introspect_schema_bulk`, 3 queries/schema on
+    ///   MySQL & PostgreSQL instead of `3 × N` per-table round-trips)
+    /// - Batched single-transaction SQLite WAL writes per schema
+    /// - `Auto` depth scaling & virtual FK detection afterwards.
     pub async fn introspect_all(
         &self,
         config: &DataSourceConfig,
         driver: &dyn DatabaseDriver,
         session: &dyn SessionHandle,
     ) -> Result<u64> {
+        {
+            let mut active = self.in_flight.lock();
+            if !active.insert(config.id) {
+                return Err(AppError::new(
+                    ErrorCode::QueryCancelled,
+                    format!(
+                        "Introspection is already queued or running for '{}'",
+                        config.name
+                    ),
+                ));
+            }
+        }
+        let _guard = InFlightGuard {
+            ds_id: config.id,
+            in_flight: self.in_flight.clone(),
+        };
+
+        let _permit = self.queue_semaphore.acquire().await.map_err(|_| {
+            AppError::new(ErrorCode::QueryCancelled, "Introspection queue was closed")
+        })?;
+
+        let hidden_schemas: HashSet<String> = self
+            .catalog
+            .list_schemas(config.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.hidden)
+            .map(|s| s.schema_name)
+            .collect();
+
         let introspector = driver.introspector();
         let schemas = introspector.list_schemas(session).await?;
 
         let mut total_objects = 0u64;
         let mut cached_schemas = Vec::with_capacity(schemas.len());
 
-        for schema in &schemas {
+        for (schema_ix, schema) in schemas.iter().enumerate() {
+            // Respect user-hidden schemas: keep metadata stub without hitting the target DB.
+            if hidden_schemas.contains(&schema.schema_name) {
+                cached_schemas.push(CachedSchema {
+                    catalog_name: schema.catalog_name.clone(),
+                    schema_name: schema.schema_name.clone(),
+                    hidden: true,
+                    level: IntrospectionLevel::Level1,
+                });
+                continue;
+            }
+
+            if schema_ix > 0 {
+                // Cooperative yield keeps local UI/runtime responsive; gentle 15ms pacing on
+                // Production environments prevents bursting target DB metadata caches.
+                tokio::task::yield_now().await;
+                if config.env_tag.is_production() {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            }
             let objects = introspector
                 .list_objects(session, &schema.schema_name, IntrospectionLevel::Level1)
                 .await?;
@@ -70,9 +168,10 @@ impl IntrospectionOrchestrator {
                 level: effective_level,
             });
 
-            for obj in objects {
-                if matches!(effective_level, IntrospectionLevel::Level1) {
-                    self.catalog.upsert_table_detail(&ObjectDetailRecord {
+            if matches!(effective_level, IntrospectionLevel::Level1) {
+                let batch: Vec<ObjectDetailRecord<'_>> = objects
+                    .iter()
+                    .map(|obj| ObjectDetailRecord {
                         ds_id: config.id,
                         catalog_name: &obj.catalog_name,
                         schema_name: &obj.schema_name,
@@ -85,9 +184,23 @@ impl IntrospectionOrchestrator {
                         columns: &[],
                         indexes: &[],
                         foreign_keys: &[],
-                    })?;
-                } else {
-                    let detail = introspector
+                    })
+                    .collect();
+                self.catalog.upsert_table_details_batch(&batch)?;
+                total_objects += objects.len() as u64;
+                continue;
+            }
+
+            // Prefer bulk schema-wide metadata introspection (3 SQL queries per schema instead of 3×N).
+            let details = if let Some(bulk) = introspector
+                .introspect_schema_bulk(session, &schema.schema_name, &objects, effective_level)
+                .await?
+            {
+                bulk
+            } else {
+                let mut collected = Vec::with_capacity(objects.len());
+                for obj in &objects {
+                    let mut detail = introspector
                         .introspect_object(
                             session,
                             &obj.schema_name,
@@ -96,30 +209,50 @@ impl IntrospectionOrchestrator {
                             effective_level,
                         )
                         .await?;
-                    let generated_ddl = detail.ddl_source.clone().or_else(|| {
-                        if matches!(obj.kind, ObjectKind::Table) {
-                            Some(driver.ddl_generator().generate_create_table(&detail))
+                    if detail.summary.row_estimate.is_none() {
+                        detail.summary.row_estimate = obj.row_estimate;
+                    }
+                    if detail.summary.comment.is_none() {
+                        detail.summary.comment = obj.comment.clone();
+                    }
+                    collected.push(detail);
+                }
+                collected
+            };
+
+            let ddls: Vec<Option<String>> = details
+                .iter()
+                .map(|detail| {
+                    detail.ddl_source.clone().or_else(|| {
+                        if matches!(detail.summary.kind, ObjectKind::Table) {
+                            Some(driver.ddl_generator().generate_create_table(detail))
                         } else {
                             None
                         }
-                    });
-                    self.catalog.upsert_table_detail(&ObjectDetailRecord {
-                        ds_id: config.id,
-                        catalog_name: &detail.summary.catalog_name,
-                        schema_name: &detail.summary.schema_name,
-                        name: &detail.summary.name,
-                        kind: detail.summary.kind,
-                        row_estimate: detail.summary.row_estimate.or(obj.row_estimate),
-                        comment: detail.summary.comment.as_deref().or(obj.comment.as_deref()),
-                        ddl_source: generated_ddl.as_deref(),
-                        level: effective_level,
-                        columns: &detail.columns,
-                        indexes: &detail.indexes,
-                        foreign_keys: &detail.foreign_keys,
-                    })?;
-                }
-                total_objects += 1;
-            }
+                    })
+                })
+                .collect();
+
+            let batch: Vec<ObjectDetailRecord<'_>> = details
+                .iter()
+                .zip(ddls.iter())
+                .map(|(detail, ddl)| ObjectDetailRecord {
+                    ds_id: config.id,
+                    catalog_name: &detail.summary.catalog_name,
+                    schema_name: &detail.summary.schema_name,
+                    name: &detail.summary.name,
+                    kind: detail.summary.kind,
+                    row_estimate: detail.summary.row_estimate,
+                    comment: detail.summary.comment.as_deref(),
+                    ddl_source: ddl.as_deref(),
+                    level: effective_level,
+                    columns: &detail.columns,
+                    indexes: &detail.indexes,
+                    foreign_keys: &detail.foreign_keys,
+                })
+                .collect();
+            self.catalog.upsert_table_details_batch(&batch)?;
+            total_objects += details.len() as u64;
         }
 
         self.catalog.upsert_schemas(config.id, &cached_schemas)?;
@@ -128,7 +261,7 @@ impl IntrospectionOrchestrator {
             ds = %config.name,
             schemas = cached_schemas.len(),
             objects = total_objects,
-            "catalog introspection complete"
+            "catalog introspection complete (bulk batched)"
         );
         Ok(total_objects)
     }
@@ -171,7 +304,7 @@ impl IntrospectionOrchestrator {
 
     /// Detects implicit foreign keys matching `<table_singular>_id` → `<table>.id`
     /// where no physical FK exists yet (`NameBasedRelationProvider` parity).
-    pub fn refresh_virtual_relations(&self, ds_id: rudmes_core::DataSourceId) -> Result<usize> {
+    pub fn refresh_virtual_relations(&self, ds_id: DataSourceId) -> Result<usize> {
         let objects = self.catalog.list_objects(ds_id, None, None, 10_000)?;
         let mut table_lookup: HashMap<String, (String, String)> = HashMap::new();
         let mut details = Vec::with_capacity(objects.len());
@@ -241,12 +374,12 @@ impl IntrospectionOrchestrator {
     }
 
     /// Drops cached metadata for one schema (`ForgetSchema`).
-    pub fn forget_schema(&self, ds_id: rudmes_core::DataSourceId, schema: &str) -> Result<()> {
+    pub fn forget_schema(&self, ds_id: DataSourceId, schema: &str) -> Result<()> {
         self.catalog.forget_schema(ds_id, schema)
     }
 
     /// Drops all cached metadata for a data source (`ForgetModel`).
-    pub fn forget_model(&self, ds_id: rudmes_core::DataSourceId) -> Result<()> {
+    pub fn forget_model(&self, ds_id: DataSourceId) -> Result<()> {
         self.catalog.forget_datasource(ds_id)
     }
 }
@@ -334,5 +467,277 @@ mod tests {
         assert_eq!(rels[0].from_column, "user_id");
         assert_eq!(rels[0].to_table, "users");
         assert_eq!(rels[0].to_column, "id");
+    }
+
+    #[tokio::test]
+    async fn bulk_introspection_avoids_n_plus_one_and_deduplicates_in_flight() {
+        use async_trait::async_trait;
+        use rudmes_core::{DialectId, SqlValue};
+        use rudmes_driver::{
+            CancelHandle, CatalogIntrospector, ConnectContext, DdlGenerator, DiagnosticsReport,
+            ExplainNode, ExplainProvider, ObjectSummary, QueryBatch, QueryResult, SchemaInfo,
+            TableDetailInfo, TypeSystem,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::mpsc;
+
+        struct NoopCancel;
+        #[async_trait]
+        impl CancelHandle for NoopCancel {
+            async fn cancel(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct MockSession;
+        #[async_trait]
+        impl SessionHandle for MockSession {
+            fn dialect(&self) -> DialectId {
+                DialectId::MySql
+            }
+            async fn ping(&self) -> Result<DiagnosticsReport> {
+                Ok(DiagnosticsReport {
+                    server_version: "8.4".into(),
+                    latency_ms: 1.0,
+                    tls_active: false,
+                    current_database: None,
+                })
+            }
+            async fn execute(&self, _sql: &str, _params: &[SqlValue]) -> Result<QueryResult> {
+                Ok(QueryResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    affected_rows: None,
+                    execution_ms: 0.1,
+                })
+            }
+            async fn execute_stream(
+                &self,
+                _sql: &str,
+                _params: &[SqlValue],
+                _tx: mpsc::Sender<Result<QueryBatch>>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn begin_transaction(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn commit(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn rollback(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn set_read_only(&self, _ro: bool) -> Result<()> {
+                Ok(())
+            }
+            fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+                Arc::new(NoopCancel)
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct MockTypeSys;
+        impl TypeSystem for MockTypeSys {
+            fn dialect(&self) -> DialectId {
+                DialectId::MySql
+            }
+        }
+
+        struct MockDdl;
+        impl DdlGenerator for MockDdl {
+            fn dialect(&self) -> DialectId {
+                DialectId::MySql
+            }
+            fn generate_create_table(&self, d: &TableDetailInfo) -> String {
+                format!("CREATE TABLE `{}` ();", d.summary.name)
+            }
+        }
+
+        struct MockExplain;
+        #[async_trait]
+        impl ExplainProvider for MockExplain {
+            async fn explain(
+                &self,
+                _s: &dyn SessionHandle,
+                _sql: &str,
+                _analyze: bool,
+            ) -> Result<ExplainNode> {
+                Ok(ExplainNode {
+                    operator: "SCAN".into(),
+                    relation: None,
+                    estimated_cost: None,
+                    estimated_rows: None,
+                    actual_time_ms: None,
+                    actual_rows: None,
+                    detail: String::new(),
+                    children: Vec::new(),
+                })
+            }
+        }
+
+        struct MockBulkIntrospector {
+            bulk_calls: Arc<AtomicUsize>,
+            per_obj_calls: Arc<AtomicUsize>,
+            delay_ms: u64,
+        }
+
+        #[async_trait]
+        impl CatalogIntrospector for MockBulkIntrospector {
+            async fn list_schemas(&self, _s: &dyn SessionHandle) -> Result<Vec<SchemaInfo>> {
+                Ok(vec![SchemaInfo {
+                    catalog_name: String::new(),
+                    schema_name: "fnb_pos".into(),
+                }])
+            }
+
+            async fn list_objects(
+                &self,
+                _s: &dyn SessionHandle,
+                schema: &str,
+                _level: IntrospectionLevel,
+            ) -> Result<Vec<ObjectSummary>> {
+                Ok((0..25)
+                    .map(|i| ObjectSummary {
+                        catalog_name: String::new(),
+                        schema_name: schema.into(),
+                        name: format!("tbl_{i}"),
+                        kind: ObjectKind::Table,
+                        row_estimate: Some(10),
+                        comment: None,
+                    })
+                    .collect())
+            }
+
+            async fn introspect_object(
+                &self,
+                _s: &dyn SessionHandle,
+                schema: &str,
+                name: &str,
+                kind: ObjectKind,
+                _level: IntrospectionLevel,
+            ) -> Result<TableDetailInfo> {
+                self.per_obj_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(TableDetailInfo {
+                    summary: ObjectSummary {
+                        catalog_name: String::new(),
+                        schema_name: schema.into(),
+                        name: name.into(),
+                        kind,
+                        row_estimate: None,
+                        comment: None,
+                    },
+                    columns: Vec::new(),
+                    indexes: Vec::new(),
+                    foreign_keys: Vec::new(),
+                    ddl_source: None,
+                })
+            }
+
+            async fn introspect_schema_bulk(
+                &self,
+                _s: &dyn SessionHandle,
+                _schema: &str,
+                objects: &[ObjectSummary],
+                _level: IntrospectionLevel,
+            ) -> Result<Option<Vec<TableDetailInfo>>> {
+                self.bulk_calls.fetch_add(1, Ordering::SeqCst);
+                if self.delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+                }
+                Ok(Some(
+                    objects
+                        .iter()
+                        .cloned()
+                        .map(|summary| TableDetailInfo {
+                            summary,
+                            columns: vec![CachedColumn {
+                                ordinal: 1,
+                                name: "id".into(),
+                                data_type: "BIGINT".into(),
+                                nullable: false,
+                                primary_key: true,
+                                default_expr: None,
+                                is_generated: false,
+                                comment: None,
+                            }],
+                            indexes: Vec::new(),
+                            foreign_keys: Vec::new(),
+                            ddl_source: None,
+                        })
+                        .collect(),
+                ))
+            }
+        }
+
+        struct MockDriver {
+            types: MockTypeSys,
+            intro: MockBulkIntrospector,
+            ddl: MockDdl,
+            explain: MockExplain,
+        }
+
+        #[async_trait]
+        impl DatabaseDriver for MockDriver {
+            fn dialect(&self) -> DialectId {
+                DialectId::MySql
+            }
+            async fn connect(&self, _ctx: ConnectContext) -> Result<Arc<dyn SessionHandle>> {
+                Ok(Arc::new(MockSession))
+            }
+            fn type_system(&self) -> &dyn TypeSystem {
+                &self.types
+            }
+            fn introspector(&self) -> &dyn CatalogIntrospector {
+                &self.intro
+            }
+            fn ddl_generator(&self) -> &dyn DdlGenerator {
+                &self.ddl
+            }
+            fn explain_provider(&self) -> &dyn ExplainProvider {
+                &self.explain
+            }
+        }
+
+        let catalog = CatalogStore::open_in_memory().unwrap();
+        let orch = IntrospectionOrchestrator::with_max_concurrency(catalog.clone(), 2);
+        let bulk_calls = Arc::new(AtomicUsize::new(0));
+        let per_obj_calls = Arc::new(AtomicUsize::new(0));
+        let driver = Arc::new(MockDriver {
+            types: MockTypeSys,
+            intro: MockBulkIntrospector {
+                bulk_calls: bulk_calls.clone(),
+                per_obj_calls: per_obj_calls.clone(),
+                delay_ms: 40,
+            },
+            ddl: MockDdl,
+            explain: MockExplain,
+        });
+        let session = Arc::new(MockSession);
+        let cfg = DataSourceConfig::new("Local MySQL", DialectId::MySql);
+
+        // Two simultaneous refreshes on the SAME DS: second must deduplicate cleanly!
+        let (r1, r2) = tokio::join!(
+            orch.introspect_all(&cfg, driver.as_ref(), session.as_ref()),
+            orch.introspect_all(&cfg, driver.as_ref(), session.as_ref()),
+        );
+        let (ok_count, err_count) = match (r1, r2) {
+            (Ok(n), Err(_)) | (Err(_), Ok(n)) => (n, 1usize),
+            other => panic!("expected 1 success + 1 deduped error, got {other:?}"),
+        };
+        assert_eq!(ok_count, 25);
+        assert_eq!(err_count, 1);
+        assert_eq!(bulk_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(per_obj_calls.load(Ordering::SeqCst), 0);
+        assert!(!orch.is_in_flight(cfg.id));
+        assert_eq!(
+            catalog.list_objects(cfg.id, None, None, 100).unwrap().len(),
+            25
+        );
     }
 }

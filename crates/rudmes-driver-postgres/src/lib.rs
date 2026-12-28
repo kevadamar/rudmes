@@ -857,6 +857,201 @@ impl CatalogIntrospector for PostgresIntrospector {
             ddl_source,
         })
     }
+
+    async fn introspect_schema_bulk(
+        &self,
+        session: &dyn SessionHandle,
+        schema: &str,
+        objects: &[ObjectSummary],
+        level: IntrospectionLevel,
+    ) -> Result<Option<Vec<TableDetailInfo>>> {
+        if objects.is_empty() || matches!(level, IntrospectionLevel::Level1) {
+            return Ok(Some(
+                objects
+                    .iter()
+                    .cloned()
+                    .map(|summary| TableDetailInfo {
+                        summary,
+                        columns: Vec::new(),
+                        indexes: Vec::new(),
+                        foreign_keys: Vec::new(),
+                        ddl_source: None,
+                    })
+                    .collect(),
+            ));
+        }
+
+        use std::collections::HashMap;
+
+        let mut cols_by_table: HashMap<String, Vec<CachedColumn>> = HashMap::new();
+        let col_sql = "
+            SELECT c.relname, a.attnum, a.attname,
+                   pg_catalog.format_type(a.atttypid, a.atttypmod),
+                   NOT a.attnotnull AS is_nullable,
+                   EXISTS (
+                       SELECT 1 FROM pg_catalog.pg_index i
+                       WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)
+                   ) AS is_pk,
+                   pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS def_expr,
+                   (a.attgenerated <> '') AS is_gen,
+                   col_description(c.oid, a.attnum)
+            FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+            WHERE n.nspname = $1
+              AND c.relkind IN ('r', 'p', 'v', 'm')
+              AND a.attnum > 0 AND NOT a.attisdropped
+            ORDER BY c.relname, a.attnum";
+        let col_res = session
+            .execute(col_sql, &[SqlValue::Text(schema.to_string())])
+            .await?;
+        for r in col_res.rows {
+            let tbl = r
+                .first()
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            cols_by_table.entry(tbl).or_default().push(CachedColumn {
+                ordinal: r
+                    .get(1)
+                    .and_then(|v| match v {
+                        SqlValue::I64(n) => Some(*n as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0),
+                name: r
+                    .get(2)
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default(),
+                data_type: r
+                    .get(3)
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default(),
+                nullable: matches!(r.get(4), Some(SqlValue::Bool(true))),
+                primary_key: matches!(r.get(5), Some(SqlValue::Bool(true))),
+                default_expr: r
+                    .get(6)
+                    .filter(|v| !v.is_null())
+                    .map(SqlValue::to_display_string),
+                is_generated: matches!(r.get(7), Some(SqlValue::Bool(true))),
+                comment: r
+                    .get(8)
+                    .filter(|v| !v.is_null())
+                    .map(SqlValue::to_display_string),
+            });
+        }
+
+        let mut idx_by_table: HashMap<String, Vec<CachedIndex>> = HashMap::new();
+        let idx_sql = "
+            SELECT t.relname, ic.relname, i.indisunique, i.indisprimary,
+                   ARRAY(
+                       SELECT a.attname::text
+                       FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                       JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+                       ORDER BY k.ord
+                   )
+            FROM pg_catalog.pg_index i
+            JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+            JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = $1
+            ORDER BY t.relname, ic.relname";
+        let idx_res = session
+            .execute(idx_sql, &[SqlValue::Text(schema.to_string())])
+            .await?;
+        for r in idx_res.rows {
+            let tbl = r
+                .first()
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let cols = match r.get(4) {
+                Some(SqlValue::Array(items)) => {
+                    items.iter().map(SqlValue::to_display_string).collect()
+                }
+                _ => Vec::new(),
+            };
+            idx_by_table.entry(tbl).or_default().push(CachedIndex {
+                name: r
+                    .get(1)
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default(),
+                columns: cols,
+                is_unique: matches!(r.get(2), Some(SqlValue::Bool(true))),
+                is_primary: matches!(r.get(3), Some(SqlValue::Bool(true))),
+            });
+        }
+
+        let mut fk_by_table: HashMap<String, Vec<CachedForeignKey>> = HashMap::new();
+        let fk_sql = "
+            SELECT tc.relname, con.conname,
+                   ARRAY(SELECT a.attname::text FROM unnest(con.conkey) k
+                         JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k),
+                   fn.nspname, fc.relname,
+                   ARRAY(SELECT a.attname::text FROM unnest(con.confkey) k
+                         JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k)
+            FROM pg_catalog.pg_constraint con
+            JOIN pg_catalog.pg_class tc ON tc.oid = con.conrelid
+            JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
+            JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid
+            JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace
+            WHERE con.contype = 'f' AND tn.nspname = $1
+            ORDER BY tc.relname, con.conname";
+        let fk_res = session
+            .execute(fk_sql, &[SqlValue::Text(schema.to_string())])
+            .await?;
+        for r in fk_res.rows {
+            let tbl = r
+                .first()
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let from_cols = match r.get(2) {
+                Some(SqlValue::Array(items)) => {
+                    items.iter().map(SqlValue::to_display_string).collect()
+                }
+                _ => Vec::new(),
+            };
+            let to_cols = match r.get(5) {
+                Some(SqlValue::Array(items)) => {
+                    items.iter().map(SqlValue::to_display_string).collect()
+                }
+                _ => Vec::new(),
+            };
+            fk_by_table.entry(tbl).or_default().push(CachedForeignKey {
+                constraint_name: r
+                    .get(1)
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default(),
+                from_columns: from_cols,
+                to_schema: r
+                    .get(3)
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default(),
+                to_table: r
+                    .get(4)
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default(),
+                to_columns: to_cols,
+                on_update: None,
+                on_delete: None,
+                is_virtual: false,
+            });
+        }
+
+        let mut out = Vec::with_capacity(objects.len());
+        for obj in objects {
+            let columns = cols_by_table.remove(&obj.name).unwrap_or_default();
+            let indexes = idx_by_table.remove(&obj.name).unwrap_or_default();
+            let foreign_keys = fk_by_table.remove(&obj.name).unwrap_or_default();
+            out.push(TableDetailInfo {
+                summary: obj.clone(),
+                columns,
+                indexes,
+                foreign_keys,
+                ddl_source: None,
+            });
+        }
+        Ok(Some(out))
+    }
 }
 
 #[derive(Debug, Default)]

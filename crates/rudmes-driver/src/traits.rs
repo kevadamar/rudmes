@@ -146,6 +146,19 @@ pub trait CatalogIntrospector: Send + Sync {
         kind: ObjectKind,
         level: IntrospectionLevel,
     ) -> Result<TableDetailInfo>;
+
+    /// Bulk schema-wide introspection returning full [`TableDetailInfo`] for all tables/views
+    /// in `schema` using a few schema-level metadata queries (instead of `3 × N` per-table
+    /// round-trips). Returning `Ok(None)` falls back to per-object [`Self::introspect_object`].
+    async fn introspect_schema_bulk(
+        &self,
+        _session: &dyn SessionHandle,
+        _schema: &str,
+        _objects: &[ObjectSummary],
+        _level: IntrospectionLevel,
+    ) -> Result<Option<Vec<TableDetailInfo>>> {
+        Ok(None)
+    }
 }
 
 /// Generates valid `CREATE TABLE` / `CREATE INDEX` DDL from introspected metadata.

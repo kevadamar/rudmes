@@ -893,6 +893,7 @@ impl WorkspaceShell {
                 }
             })),
             on_cycle_ds: None,
+            on_list_ds: None,
             on_explain: Some(Rc::new({
                 let w = weak.clone();
                 move |sql, ds_opt, analyze, window, cx| {
@@ -1102,6 +1103,7 @@ impl WorkspaceShell {
     fn build_console_callbacks(&self, cx: &mut Context<Self>) -> ConsoleCallbacks {
         let mut cbs = self.console_callbacks(cx);
         let ds_store = self.hooks.datasource_store.clone();
+        let ds_store_list = ds_store.clone();
         cbs.on_cycle_ds = Some(Rc::new(move |cur_id| {
             let list = ds_store
                 .as_ref()
@@ -1114,6 +1116,15 @@ impl WorkspaceShell {
                 .and_then(|id| list.iter().position(|(_, c)| c.id == id))
                 .map_or(0, |i| (i + 1) % list.len());
             list.get(idx).map(|(_, c)| c.clone())
+        }));
+        cbs.on_list_ds = Some(Rc::new(move || {
+            ds_store_list
+                .as_ref()
+                .and_then(|s| s.load_all().ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, c)| c)
+                .collect()
         }));
         cbs
     }

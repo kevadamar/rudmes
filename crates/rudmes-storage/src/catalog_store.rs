@@ -345,6 +345,36 @@ impl CatalogStore {
 
     /// Replaces one object's detail (columns, indexes, FKs, DDL) — fragment refresh.
     pub fn upsert_table_detail(&self, record: &ObjectDetailRecord<'_>) -> Result<i64> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(storage_err("begin upsert detail"))?;
+        let object_id = Self::upsert_table_detail_in_tx(&tx, record)?;
+        tx.commit().map_err(storage_err("commit detail"))?;
+        Ok(object_id)
+    }
+
+    /// Replaces a batch of object details inside a single SQLite WAL transaction,
+    /// eliminating per-table `fsync` overhead during bulk schema introspection.
+    pub fn upsert_table_details_batch(&self, records: &[ObjectDetailRecord<'_>]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(storage_err("begin batch upsert detail"))?;
+        for record in records {
+            let _ = Self::upsert_table_detail_in_tx(&tx, record)?;
+        }
+        tx.commit().map_err(storage_err("commit batch detail"))?;
+        Ok(())
+    }
+
+    fn upsert_table_detail_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        record: &ObjectDetailRecord<'_>,
+    ) -> Result<i64> {
         let ObjectDetailRecord {
             ds_id,
             catalog_name,
@@ -362,11 +392,6 @@ impl CatalogStore {
         let ds = ds_id.to_string();
         let kind_s = kind_to_str(kind);
         let level_s = level_str(level);
-
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(storage_err("begin upsert detail"))?;
 
         tx.execute(
             "INSERT INTO db_objects (
@@ -501,7 +526,6 @@ impl CatalogStore {
         )
         .map_err(storage_err("insert fts"))?;
 
-        tx.commit().map_err(storage_err("commit detail"))?;
         Ok(object_id)
     }
 

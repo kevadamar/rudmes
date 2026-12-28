@@ -7822,11 +7822,14 @@ dependencies = [
 name = "rudmes-introspect"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "parking_lot 0.13.0",
  "rudmes-core",
  "rudmes-driver",
  "rudmes-storage",
  "serde",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 

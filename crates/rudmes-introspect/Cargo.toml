@@ -13,8 +13,11 @@ workspace = true
 rudmes-core.workspace = true
 rudmes-driver.workspace = true
 rudmes-storage.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true
