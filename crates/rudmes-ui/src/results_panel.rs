@@ -6,17 +6,16 @@ use crate::theme::{brutal_ink, brutal_shadow, brutal_tint, tabular_nums};
 use gpui::{
     App, AppContext as _, Axis, Context, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled, UniformListScrollHandle, Window, div,
+    StatefulInteractiveElement as _, Styled, UniformListScrollHandle, Window, div, point,
     prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_component::input::{Input, InputState};
+use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::scroll::{ScrollableMask, Scrollbar};
 use gpui_component::theme::ActiveTheme as _;
-use gpui_component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
-};
+use gpui_component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use rudmes_core::{ColumnMeta, DataSourceConfig, DialectId, ErrorLocation, SqlValue};
 use rudmes_grid::ChunkedColumnStore;
 use std::rc::Rc;
@@ -54,6 +53,7 @@ pub struct ResultsPanel {
     next_id: u64,
     scroll_handle: UniformListScrollHandle,
     h_scroll_handle: ScrollHandle,
+    tabs_scroll_handle: ScrollHandle,
     on_jump_error: Option<JumpToErrorCb>,
     on_refresh_tab: Option<RefreshResultTabCb>,
 }
@@ -81,6 +81,7 @@ impl ResultsPanel {
             next_id: 1,
             scroll_handle: UniformListScrollHandle::new(),
             h_scroll_handle: ScrollHandle::new(),
+            tabs_scroll_handle: ScrollHandle::new(),
             on_jump_error,
             on_refresh_tab,
         }
@@ -246,6 +247,12 @@ impl ResultsPanel {
         }
     }
 
+    fn toggle_pin_by_id(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.toggle_pin(ix, cx);
+        }
+    }
+
     fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             self.tabs.remove(ix);
@@ -254,6 +261,40 @@ impl ResultsPanel {
             }
             cx.notify();
         }
+    }
+
+    fn close_tab_by_id(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.close_tab(ix, cx);
+        }
+    }
+
+    fn close_other_tabs(&mut self, keep_tab_id: u64, cx: &mut Context<Self>) {
+        apply_close_other_tabs(&mut self.tabs, &mut self.active_ix, keep_tab_id);
+        cx.notify();
+    }
+
+    fn close_tabs_to_right(&mut self, anchor_tab_id: u64, cx: &mut Context<Self>) {
+        apply_close_tabs_to_right(&mut self.tabs, &mut self.active_ix, anchor_tab_id);
+        cx.notify();
+    }
+
+    fn close_unpinned_tabs(&mut self, cx: &mut Context<Self>) {
+        apply_close_unpinned_tabs(&mut self.tabs, &mut self.active_ix);
+        cx.notify();
+    }
+
+    fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        self.tabs.clear();
+        self.active_ix = 0;
+        cx.notify();
+    }
+
+    fn nudge_tabs_scroll(&self, delta_x: f32) {
+        let cur = self.tabs_scroll_handle.offset();
+        let max_x = f32::from(self.tabs_scroll_handle.max_offset().x).max(0.0);
+        let next_x = (f32::from(cur.x) + delta_x).clamp(-max_x, 0.0);
+        self.tabs_scroll_handle.set_offset(point(px(next_x), cur.y));
     }
 }
 
@@ -354,117 +395,339 @@ impl Render for ResultsPanel {
         let can_export = active.error.is_none() && !active.columns.is_empty();
         let tab_for_export = active.clone();
         let refresh_cb = self.on_refresh_tab.clone();
+        let refresh_cb_menu = self.on_refresh_tab.clone();
+        let weak_self = cx.weak_entity();
+        let tab_count = self.tabs.len();
+        let show_scroll_arrows = tab_count > 3;
+
+        let tab_items = self.tabs.iter().enumerate().map(|(ix, t)| {
+            let is_active = ix == self.active_ix;
+            let tab_id = t.id;
+            let tab_title = t.title.clone();
+            let is_pinned = t.pinned;
+            let tab_snapshot = t.clone();
+            let can_tab_refresh =
+                t.data_source.is_some() && !t.sql_preview.trim().is_empty() && !t.refreshing;
+            let can_tab_export = t.error.is_none() && !t.columns.is_empty();
+            let has_others = tab_count > 1;
+            let has_right = ix + 1 < tab_count;
+            let weak_menu = weak_self.clone();
+            let refresh_for_tab = refresh_cb_menu.clone();
+            let lbl = if t.pinned {
+                format!("[PIN] {}", t.title)
+            } else {
+                t.title.clone()
+            };
+
+            h_flex()
+                .id(SharedString::from(format!("res-tab-wrap-{tab_id}")))
+                .flex_shrink_0()
+                .gap_0p5()
+                .px_1()
+                .rounded(px(3.0))
+                .items_center()
+                .when(is_active, |d| {
+                    d.bg(tint)
+                        .border_1()
+                        .border_color(ink)
+                        .shadow(brutal_shadow(is_dark, 1.5))
+                })
+                .when(!is_active, |d| d.hover(|s| s.bg(theme.muted)))
+                .child(
+                    Button::new(SharedString::from(format!("res-tab-{tab_id}")))
+                        .xsmall()
+                        .ghost()
+                        .label(lbl)
+                        .tooltip("Click to switch • Right-click for tab options")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(pos) = this.tabs.iter().position(|x| x.id == tab_id) {
+                                this.active_ix = pos;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("res-pin-{tab_id}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(Icon::empty().path(if is_pinned {
+                            "icons/star-fill.svg"
+                        } else {
+                            "icons/star.svg"
+                        }))
+                        .tooltip("Pin / Unpin result tab")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_pin_by_id(tab_id, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("res-cls-{tab_id}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(Icon::empty().path("icons/close.svg"))
+                        .tooltip("Close this result tab")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_tab_by_id(tab_id, cx);
+                        })),
+                )
+                .context_menu(move |menu, _, _| {
+                    let w_pin = weak_menu.clone();
+                    let w_rename = weak_menu.clone();
+                    let w_close = weak_menu.clone();
+                    let w_others = weak_menu.clone();
+                    let w_right = weak_menu.clone();
+                    let w_unpinned = weak_menu.clone();
+                    let w_all = weak_menu.clone();
+                    let title_for_rename = tab_title.clone();
+                    let snap_refresh = tab_snapshot.clone();
+                    let snap_export = tab_snapshot.clone();
+                    let ref_cb = refresh_for_tab.clone();
+
+                    menu.label(tab_title.clone())
+                        .item(
+                            PopupMenuItem::new("Refresh Tab")
+                                .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                                .disabled(!can_tab_refresh || ref_cb.is_none())
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &ref_cb {
+                                        let cb = cb.clone();
+                                        let snap = snap_refresh.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            cb(
+                                                snap.id,
+                                                snap.sql_preview,
+                                                snap.data_source,
+                                                snap.bound_params,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(if is_pinned { "Unpin Tab" } else { "Pin Tab" })
+                                .icon(Icon::empty().path(if is_pinned {
+                                    "icons/star-fill.svg"
+                                } else {
+                                    "icons/star.svg"
+                                }))
+                                .on_click(move |_, _, cx| {
+                                    let _ = w_pin.update(cx, |this, cx| {
+                                        this.toggle_pin_by_id(tab_id, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Rename Tab…").on_click(move |_, window, cx| {
+                                let w = w_rename.clone();
+                                let cur = title_for_rename.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = w.update(cx, |this, cx| {
+                                        this.open_rename_dialog(tab_id, cur, window, cx);
+                                    });
+                                });
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Export Data (CSV / SQL INSERT / JSON)…")
+                                .icon(Icon::empty().path("icons/file-text.svg"))
+                                .disabled(!can_tab_export)
+                                .on_click(move |_, window, cx| {
+                                    let snap = snap_export.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let store = Arc::new(result_tab_to_store(&snap));
+                                        let table = infer_table_name_from_sql(
+                                            &snap.sql_preview,
+                                            &snap.title,
+                                        );
+                                        let dialect = snap
+                                            .data_source
+                                            .as_ref()
+                                            .map_or(DialectId::PostgreSql, |ds| ds.dialect);
+                                        open_export_dialog(store, table, dialect, window, cx);
+                                    });
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("Close This Tab")
+                                .icon(Icon::empty().path("icons/close.svg"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = w_close.update(cx, |this, cx| {
+                                        this.close_tab_by_id(tab_id, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Close Other Tabs")
+                                .disabled(!has_others)
+                                .on_click(move |_, _, cx| {
+                                    let _ = w_others.update(cx, |this, cx| {
+                                        this.close_other_tabs(tab_id, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Close Tabs to the Right")
+                                .disabled(!has_right)
+                                .on_click(move |_, _, cx| {
+                                    let _ = w_right.update(cx, |this, cx| {
+                                        this.close_tabs_to_right(tab_id, cx);
+                                    });
+                                }),
+                        )
+                        .item(PopupMenuItem::new("Close Unpinned Tabs").on_click(
+                            move |_, _, cx| {
+                                let _ = w_unpinned.update(cx, |this, cx| {
+                                    this.close_unpinned_tabs(cx);
+                                });
+                            },
+                        ))
+                        .item(
+                            PopupMenuItem::new("Close All Tabs").on_click(move |_, _, cx| {
+                                let _ = w_all.update(cx, |this, cx| {
+                                    this.close_all_tabs(cx);
+                                });
+                            }),
+                        )
+                })
+        });
 
         let tab_strip = h_flex()
             .w_full()
             .px_2()
             .py_1()
-            .gap_1()
+            .gap_1p5()
             .border_b_2()
             .border_color(ink)
             .bg(theme.tab_bar)
             .items_center()
             .child(
-                Button::new("res-refresh-active")
-                    .outline()
-                    .xsmall()
-                    .border_1()
-                    .border_color(ink)
-                    .disabled(!can_refresh || active_refreshing)
-                    .icon(Icon::empty().path("icons/refresh-cw.svg"))
-                    .label(if active_refreshing {
-                        "Refreshing…"
-                    } else {
-                        "Refresh"
-                    })
-                    .tooltip("Re-run SQL query for the active result tab")
-                    .on_click(move |_, window, cx| {
-                        if let Some(cb) = &refresh_cb {
-                            cb(
-                                active_id_for_refresh,
-                                active_sql_for_refresh.clone(),
-                                active_ds_for_refresh.clone(),
-                                active_params_for_refresh.clone(),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
-            )
-            .child(
-                Button::new("res-export-active")
-                    .outline()
-                    .xsmall()
-                    .border_1()
-                    .border_color(ink)
-                    .disabled(!can_export)
-                    .icon(Icon::empty().path("icons/file-text.svg"))
-                    .label("Export")
-                    .tooltip(
-                        "Export or Copy Result Set (CSV, SQL INSERT, Multi-Row INSERT, JSON, Excel .xlsx, Markdown…)",
-                    )
-                    .on_click(move |_, window, cx| {
-                        let store = Arc::new(result_tab_to_store(&tab_for_export));
-                        let table = infer_table_name_from_sql(
-                            &tab_for_export.sql_preview,
-                            &tab_for_export.title,
-                        );
-                        let dialect = tab_for_export
-                            .data_source
-                            .as_ref()
-                            .map_or(DialectId::PostgreSql, |ds| ds.dialect);
-                        open_export_dialog(store, table, dialect, window, cx);
-                    }),
-            )
-            .children(self.tabs.iter().enumerate().map(|(ix, t)| {
-                let is_active = ix == self.active_ix;
-                let lbl = if t.pinned {
-                    format!("[PIN] {}", t.title)
-                } else {
-                    t.title.clone()
-                };
                 h_flex()
-                    .gap_0p5()
+                    .flex_shrink_0()
+                    .gap_1()
                     .items_center()
                     .child(
-                        Button::new(SharedString::from(format!("res-tab-{ix}")))
+                        Button::new("res-refresh-active")
+                            .outline()
                             .xsmall()
-                            .ghost()
-                            .selected(is_active)
-                            .label(lbl)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_ix = ix;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("res-pin-{ix}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::empty().path(if t.pinned {
-                                "icons/star-fill.svg"
+                            .border_1()
+                            .border_color(ink)
+                            .disabled(!can_refresh || active_refreshing)
+                            .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                            .label(if active_refreshing {
+                                "Refreshing…"
                             } else {
-                                "icons/star.svg"
-                            }))
-                            .tooltip("Pin / Unpin result tab")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_pin(ix, cx);
-                            })),
+                                "Refresh"
+                            })
+                            .tooltip("Re-run SQL query for the active result tab")
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &refresh_cb {
+                                    cb(
+                                        active_id_for_refresh,
+                                        active_sql_for_refresh.clone(),
+                                        active_ds_for_refresh.clone(),
+                                        active_params_for_refresh.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("res-cls-{ix}")))
+                        Button::new("res-export-active")
+                            .outline()
                             .xsmall()
-                            .ghost()
-                            .icon(Icon::empty().path("icons/close.svg"))
-                            .tooltip("Close result tab")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_tab(ix, cx);
-                            })),
+                            .border_1()
+                            .border_color(ink)
+                            .disabled(!can_export)
+                            .icon(Icon::empty().path("icons/file-text.svg"))
+                            .label("Export")
+                            .tooltip(
+                                "Export or Copy Result Set (CSV, SQL INSERT, Multi-Row INSERT, JSON, Excel .xlsx, Markdown…)",
+                            )
+                            .on_click(move |_, window, cx| {
+                                let store = Arc::new(result_tab_to_store(&tab_for_export));
+                                let table = infer_table_name_from_sql(
+                                    &tab_for_export.sql_preview,
+                                    &tab_for_export.title,
+                                );
+                                let dialect = tab_for_export
+                                    .data_source
+                                    .as_ref()
+                                    .map_or(DialectId::PostgreSql, |ds| ds.dialect);
+                                open_export_dialog(store, table, dialect, window, cx);
+                            }),
+                    ),
+            )
+            .when(show_scroll_arrows, |d| {
+                d.child(
+                    Button::new("res-tabs-scroll-left")
+                        .ghost()
+                        .xsmall()
+                        .flex_shrink_0()
+                        .label("‹")
+                        .tooltip("Scroll result tabs left")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.nudge_tabs_scroll(220.0);
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                        let delta = ev.delta.pixel_delta(px(20.0));
+                        let dx = if f32::from(delta.x).abs() > 0.1 {
+                            f32::from(delta.x)
+                        } else {
+                            f32::from(delta.y)
+                        };
+                        if dx.abs() > 0.1 {
+                            this.nudge_tabs_scroll(dx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        h_flex()
+                            .id("rudmes-results-tabs-scroll")
+                            .w_full()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tabs_scroll_handle)
+                            .gap_1()
+                            .items_center()
+                            .children(tab_items),
                     )
-            }))
+                    .child(ScrollableMask::new(
+                        Axis::Horizontal,
+                        &self.tabs_scroll_handle,
+                    )),
+            )
+            .when(show_scroll_arrows, |d| {
+                d.child(
+                    Button::new("res-tabs-scroll-right")
+                        .ghost()
+                        .xsmall()
+                        .flex_shrink_0()
+                        .label("›")
+                        .tooltip("Scroll result tabs right")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.nudge_tabs_scroll(-220.0);
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 h_flex()
-                    .ml_auto()
+                    .flex_shrink_0()
+                    .pl_1p5()
+                    .border_l_1()
+                    .border_color(theme.border)
                     .gap_1p5()
                     .items_center()
                     .child(
@@ -847,9 +1110,87 @@ pub fn infer_table_name_from_sql(sql: &str, fallback_title: &str) -> String {
     }
 }
 
+fn apply_close_other_tabs(tabs: &mut Vec<ResultTab>, active_ix: &mut usize, keep_tab_id: u64) {
+    tabs.retain(|t| t.id == keep_tab_id || t.pinned);
+    *active_ix = tabs
+        .iter()
+        .position(|t| t.id == keep_tab_id)
+        .unwrap_or_else(|| tabs.len().saturating_sub(1));
+}
+
+fn apply_close_tabs_to_right(tabs: &mut Vec<ResultTab>, active_ix: &mut usize, anchor_tab_id: u64) {
+    let Some(anchor_pos) = tabs.iter().position(|t| t.id == anchor_tab_id) else {
+        return;
+    };
+    let mut kept = Vec::with_capacity(tabs.len());
+    for (ix, tab) in tabs.drain(..).enumerate() {
+        if ix <= anchor_pos || tab.pinned {
+            kept.push(tab);
+        }
+    }
+    *tabs = kept;
+    if *active_ix >= tabs.len() {
+        *active_ix = tabs.len().saturating_sub(1);
+    }
+}
+
+fn apply_close_unpinned_tabs(tabs: &mut Vec<ResultTab>, active_ix: &mut usize) {
+    tabs.retain(|t| t.pinned);
+    if *active_ix >= tabs.len() {
+        *active_ix = tabs.len().saturating_sub(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_tab(id: u64, pinned: bool) -> ResultTab {
+        ResultTab {
+            id,
+            title: format!("Tab {id}"),
+            pinned,
+            sql_preview: format!("SELECT {id}"),
+            data_source: None,
+            bound_params: Vec::new(),
+            refreshing: false,
+            columns: vec!["x".into()],
+            rows: vec![vec![id.to_string()]],
+            affected_rows: None,
+            exec_ms: 1.0,
+            fetch_ms: 0.1,
+            error: None,
+            error_location: None,
+            source_tab_id: None,
+        }
+    }
+
+    #[test]
+    fn closes_other_right_and_unpinned_tabs_respecting_pins() {
+        let mut tabs = vec![
+            sample_tab(1, true),
+            sample_tab(2, false),
+            sample_tab(3, false),
+            sample_tab(4, false),
+        ];
+        let mut active_ix = 3;
+
+        apply_close_tabs_to_right(&mut tabs, &mut active_ix, 2);
+        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(active_ix, 1);
+
+        tabs.push(sample_tab(5, false));
+        apply_close_other_tabs(&mut tabs, &mut active_ix, 5);
+        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 5]);
+        assert_eq!(active_ix, 1);
+
+        apply_close_unpinned_tabs(&mut tabs, &mut active_ix);
+        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1]);
+        assert_eq!(active_ix, 0);
+    }
 
     #[test]
     fn infers_table_name_through_sql_comments_and_schema_prefix() {
