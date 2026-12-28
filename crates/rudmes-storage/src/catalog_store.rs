@@ -5,7 +5,7 @@ use crate::migrations::{Migration, run_migrations};
 use crate::permissions::{default_data_dir, ensure_secure_dir, ensure_secure_file};
 use parking_lot::Mutex;
 use rudmes_core::{AppError, DataSourceId, IntrospectionLevel, ObjectKind, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -101,6 +101,17 @@ const CATALOG_MIGRATIONS: &[Migration] = &[
                 to_column      TEXT NOT NULL,
                 PRIMARY KEY (data_source_id, from_schema, from_table, from_column)
             );
+        ",
+    },
+    Migration {
+        version: 3,
+        name: "align_catalog_fts_rowid_with_object_id",
+        sql: "
+            DELETE FROM catalog_fts;
+            INSERT INTO catalog_fts (rowid, data_source_id, object_id, schema_name, object_name, object_kind, detail_text)
+            SELECT o.id, o.data_source_id, o.id, o.schema_name, o.object_name, o.object_kind,
+                   COALESCE((SELECT GROUP_CONCAT(c.column_name, ' ') FROM object_columns c WHERE c.object_id = o.id), '')
+            FROM db_objects o;
         ",
     },
 ];
@@ -213,9 +224,14 @@ pub struct CatalogSearchHit {
 }
 
 /// Thread-safe handle to `~/.local/share/rudmes/catalog.db`.
+///
+/// Uses a dedicated WAL read-only connection (`read_conn`) separate from the writer
+/// (`conn`) on disk-backed databases so UI reads (Explorer, autocomplete, Go-to-Object)
+/// never block waiting on background introspection writes.
 #[derive(Clone)]
 pub struct CatalogStore {
     conn: Arc<Mutex<Connection>>,
+    read_conn: Arc<Mutex<Connection>>,
     path: Option<PathBuf>,
 }
 
@@ -254,8 +270,27 @@ impl CatalogStore {
         })?;
         run_migrations(&mut conn, Some(path), CATALOG_MIGRATIONS)?;
         ensure_secure_file(path)?;
+
+        // Dedicated read-only WAL connection so UI reads never stall behind heavy
+        // background introspection writes.
+        let read_conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| {
+            AppError::storage(format!("Failed to open read-only catalog handle: {e}"))
+                .with_source(e)
+        })?;
+        read_conn
+            .execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
+            .map_err(|e| {
+                AppError::storage(format!("Failed to configure catalog read pragmas: {e}"))
+                    .with_source(e)
+            })?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conn: Arc::new(Mutex::new(read_conn)),
             path: Some(path.to_path_buf()),
         })
     }
@@ -268,8 +303,10 @@ impl CatalogStore {
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(|e| AppError::storage(format!("PRAGMA failed: {e}")).with_source(e))?;
         run_migrations(&mut conn, None, CATALOG_MIGRATIONS)?;
+        let shared = Arc::new(Mutex::new(conn));
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: shared.clone(),
+            read_conn: shared,
             path: None,
         })
     }
@@ -301,9 +338,12 @@ impl CatalogStore {
     }
 
     /// Lists cached schemas for a data source.
+    ///
+    /// Falls back to distinct schemas present in `db_objects` if `schemas` is still
+    /// empty (for instance, recovering gracefully from an interrupted earlier run).
     pub fn list_schemas(&self, ds_id: DataSourceId) -> Result<Vec<CachedSchema>> {
         let ds = ds_id.to_string();
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let mut stmt = conn
             .prepare(
                 "SELECT catalog_name, schema_name, hidden, level
@@ -322,8 +362,34 @@ impl CatalogStore {
                 })
             })
             .map_err(storage_err("query list_schemas"))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(storage_err("read schema row"))
+        let schemas = rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage_err("read schema row"))?;
+        if !schemas.is_empty() {
+            return Ok(schemas);
+        }
+
+        let mut fallback = conn
+            .prepare(
+                "SELECT DISTINCT catalog_name, schema_name
+                 FROM db_objects
+                 WHERE data_source_id = ?1 AND schema_name <> ''
+                 ORDER BY catalog_name, schema_name",
+            )
+            .map_err(storage_err("prepare fallback list_schemas"))?;
+        let fb_rows = fallback
+            .query_map(params![ds], |row| {
+                Ok(CachedSchema {
+                    catalog_name: row.get(0)?,
+                    schema_name: row.get(1)?,
+                    hidden: false,
+                    level: IntrospectionLevel::Level1,
+                })
+            })
+            .map_err(storage_err("query fallback list_schemas"))?;
+        fb_rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage_err("read fallback schema row"))
     }
 
     /// Toggles schema visibility in the Database Explorer.
@@ -393,18 +459,26 @@ impl CatalogStore {
         let kind_s = kind_to_str(kind);
         let level_s = level_str(level);
 
-        tx.execute(
-            "INSERT INTO db_objects (
-                 data_source_id, catalog_name, schema_name, object_name, object_kind,
-                 row_estimate, comment, ddl_source, level
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(data_source_id, catalog_name, schema_name, object_name, object_kind)
-             DO UPDATE SET
-                 row_estimate = COALESCE(excluded.row_estimate, db_objects.row_estimate),
-                 comment      = COALESCE(excluded.comment, db_objects.comment),
-                 ddl_source   = COALESCE(excluded.ddl_source, db_objects.ddl_source),
-                 level        = excluded.level",
-            params![
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO db_objects (
+                         data_source_id, catalog_name, schema_name, object_name, object_kind,
+                         row_estimate, comment, ddl_source, level
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(data_source_id, catalog_name, schema_name, object_name, object_kind)
+                     DO UPDATE SET
+                         row_estimate = COALESCE(excluded.row_estimate, db_objects.row_estimate),
+                         comment      = COALESCE(excluded.comment, db_objects.comment),
+                         ddl_source   = COALESCE(excluded.ddl_source, db_objects.ddl_source),
+                         level        = CASE
+                             WHEN excluded.level = 'level1' AND db_objects.level <> 'level1'
+                             THEN db_objects.level
+                             ELSE excluded.level
+                         END",
+                )
+                .map_err(storage_err("prepare upsert db_object"))?;
+            stmt.execute(params![
                 ds,
                 catalog_name,
                 schema_name,
@@ -414,117 +488,147 @@ impl CatalogStore {
                 comment,
                 ddl_source,
                 level_s
-            ],
-        )
-        .map_err(storage_err("upsert db_object"))?;
+            ])
+            .map_err(storage_err("upsert db_object"))?;
+        }
 
-        let object_id: i64 = tx
-            .query_row(
-                "SELECT id FROM db_objects
-                 WHERE data_source_id = ?1 AND catalog_name = ?2
-                   AND schema_name = ?3 AND object_name = ?4 AND object_kind = ?5",
+        let object_id: i64 = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT id FROM db_objects
+                     WHERE data_source_id = ?1 AND catalog_name = ?2
+                       AND schema_name = ?3 AND object_name = ?4 AND object_kind = ?5",
+                )
+                .map_err(storage_err("prepare fetch db_object id"))?;
+            stmt.query_row(
                 params![ds, catalog_name, schema_name, name, kind_s],
                 |row| row.get(0),
             )
-            .map_err(storage_err("fetch db_object id"))?;
+            .map_err(storage_err("fetch db_object id"))?
+        };
 
         if !matches!(level, IntrospectionLevel::Level1) {
-            tx.execute(
-                "DELETE FROM object_columns WHERE object_id = ?1",
-                params![object_id],
-            )
-            .map_err(storage_err("clear columns"))?;
-            for c in columns {
-                tx.execute(
-                    "INSERT INTO object_columns (
-                         object_id, ordinal, column_name, data_type, nullable,
-                         primary_key, default_expr, is_generated, comment
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        object_id,
-                        i64::from(c.ordinal),
-                        c.name,
-                        c.data_type,
-                        i64::from(c.nullable),
-                        i64::from(c.primary_key),
-                        c.default_expr,
-                        i64::from(c.is_generated),
-                        c.comment,
-                    ],
-                )
-                .map_err(storage_err("insert column"))?;
+            tx.prepare_cached("DELETE FROM object_columns WHERE object_id = ?1")
+                .map_err(storage_err("prepare clear columns"))?
+                .execute(params![object_id])
+                .map_err(storage_err("clear columns"))?;
+            if !columns.is_empty() {
+                let mut col_stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO object_columns (
+                             object_id, ordinal, column_name, data_type, nullable,
+                             primary_key, default_expr, is_generated, comment
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )
+                    .map_err(storage_err("prepare insert column"))?;
+                for c in columns {
+                    col_stmt
+                        .execute(params![
+                            object_id,
+                            i64::from(c.ordinal),
+                            c.name,
+                            c.data_type,
+                            i64::from(c.nullable),
+                            i64::from(c.primary_key),
+                            c.default_expr,
+                            i64::from(c.is_generated),
+                            c.comment,
+                        ])
+                        .map_err(storage_err("insert column"))?;
+                }
             }
 
-            tx.execute(
-                "DELETE FROM object_indexes WHERE object_id = ?1",
-                params![object_id],
-            )
-            .map_err(storage_err("clear indexes"))?;
-            for idx in indexes {
-                let cols_json = serde_json::to_string(&idx.columns)
-                    .map_err(|e| AppError::storage(format!("serialize index cols: {e}")))?;
-                tx.execute(
-                    "INSERT INTO object_indexes (object_id, index_name, columns_json, is_unique, is_primary)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        object_id,
-                        idx.name,
-                        cols_json,
-                        i64::from(idx.is_unique),
-                        i64::from(idx.is_primary),
-                    ],
-                )
-                .map_err(storage_err("insert index"))?;
+            tx.prepare_cached("DELETE FROM object_indexes WHERE object_id = ?1")
+                .map_err(storage_err("prepare clear indexes"))?
+                .execute(params![object_id])
+                .map_err(storage_err("clear indexes"))?;
+            if !indexes.is_empty() {
+                let mut idx_stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO object_indexes (object_id, index_name, columns_json, is_unique, is_primary)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .map_err(storage_err("prepare insert index"))?;
+                for idx in indexes {
+                    let cols_json = serde_json::to_string(&idx.columns)
+                        .map_err(|e| AppError::storage(format!("serialize index cols: {e}")))?;
+                    idx_stmt
+                        .execute(params![
+                            object_id,
+                            idx.name,
+                            cols_json,
+                            i64::from(idx.is_unique),
+                            i64::from(idx.is_primary),
+                        ])
+                        .map_err(storage_err("insert index"))?;
+                }
             }
 
-            tx.execute(
-                "DELETE FROM object_foreign_keys WHERE object_id = ?1",
-                params![object_id],
-            )
-            .map_err(storage_err("clear fks"))?;
-            for fk in foreign_keys {
-                let from_json = serde_json::to_string(&fk.from_columns)
-                    .map_err(|e| AppError::storage(format!("serialize fk from cols: {e}")))?;
-                let to_json = serde_json::to_string(&fk.to_columns)
-                    .map_err(|e| AppError::storage(format!("serialize fk to cols: {e}")))?;
-                tx.execute(
-                    "INSERT INTO object_foreign_keys (
-                         object_id, constraint_name, from_columns, to_schema, to_table,
-                         to_columns, on_update, on_delete, is_virtual
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        object_id,
-                        fk.constraint_name,
-                        from_json,
-                        fk.to_schema,
-                        fk.to_table,
-                        to_json,
-                        fk.on_update,
-                        fk.on_delete,
-                        i64::from(fk.is_virtual),
-                    ],
-                )
-                .map_err(storage_err("insert fk"))?;
+            tx.prepare_cached("DELETE FROM object_foreign_keys WHERE object_id = ?1")
+                .map_err(storage_err("prepare clear fks"))?
+                .execute(params![object_id])
+                .map_err(storage_err("clear fks"))?;
+            if !foreign_keys.is_empty() {
+                let mut fk_stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO object_foreign_keys (
+                             object_id, constraint_name, from_columns, to_schema, to_table,
+                             to_columns, on_update, on_delete, is_virtual
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )
+                    .map_err(storage_err("prepare insert fk"))?;
+                for fk in foreign_keys {
+                    let from_json = serde_json::to_string(&fk.from_columns)
+                        .map_err(|e| AppError::storage(format!("serialize fk from cols: {e}")))?;
+                    let to_json = serde_json::to_string(&fk.to_columns)
+                        .map_err(|e| AppError::storage(format!("serialize fk to cols: {e}")))?;
+                    fk_stmt
+                        .execute(params![
+                            object_id,
+                            fk.constraint_name,
+                            from_json,
+                            fk.to_schema,
+                            fk.to_table,
+                            to_json,
+                            fk.on_update,
+                            fk.on_delete,
+                            i64::from(fk.is_virtual),
+                        ])
+                        .map_err(storage_err("insert fk"))?;
+                }
             }
         }
 
-        // Update FTS5 index with object name + column names for instant Cmd+O lookup.
-        let detail_text = columns
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        tx.execute(
-            "DELETE FROM catalog_fts WHERE object_id = ?1",
-            params![object_id],
-        )
-        .map_err(storage_err("delete fts"))?;
-        tx.execute(
-            "INSERT INTO catalog_fts (data_source_id, object_id, schema_name, object_name, object_kind, detail_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![ds, object_id, schema_name, name, kind_s, detail_text],
-        )
-        .map_err(storage_err("insert fts"))?;
+        // Update FTS5 index keyed by `rowid = object_id` for O(log N) deletes/inserts
+        // instead of scanning UNINDEXED `object_id` across tens of thousands of rows.
+        let skip_fts_update = if matches!(level, IntrospectionLevel::Level1) {
+            tx.prepare_cached("SELECT 1 FROM catalog_fts WHERE rowid = ?1")
+                .map_err(storage_err("prepare check fts"))?
+                .query_row(params![object_id], |_| Ok(()))
+                .optional()
+                .map_err(storage_err("check fts"))?
+                .is_some()
+        } else {
+            false
+        };
+        if !skip_fts_update {
+            let detail_text = columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            tx.prepare_cached("DELETE FROM catalog_fts WHERE rowid = ?1")
+                .map_err(storage_err("prepare delete fts"))?
+                .execute(params![object_id])
+                .map_err(storage_err("delete fts"))?;
+            tx.prepare_cached(
+                "INSERT INTO catalog_fts (rowid, data_source_id, object_id, schema_name, object_name, object_kind, detail_text)
+                 VALUES (?1, ?2, ?1, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(storage_err("prepare insert fts"))?
+            .execute(params![object_id, ds, schema_name, name, kind_s, detail_text])
+            .map_err(storage_err("insert fts"))?;
+        }
 
         Ok(object_id)
     }
@@ -538,7 +642,7 @@ impl CatalogStore {
         limit: usize,
     ) -> Result<Vec<CachedObject>> {
         let ds = ds_id.to_string();
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let like_pattern = name_contains
             .filter(|q| !q.is_empty())
             .map(|q| format!("%{}%", q.to_ascii_lowercase()));
@@ -582,7 +686,7 @@ impl CatalogStore {
     /// Counts cached objects across one data source (lightweight Explorer badge).
     pub fn count_objects(&self, ds_id: DataSourceId) -> Result<u64> {
         let ds = ds_id.to_string();
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM db_objects WHERE data_source_id = ?1",
@@ -595,7 +699,7 @@ impl CatalogStore {
 
     /// Fetches full details (columns, indexes, FKs, DDL) for one cached object.
     pub fn get_table_detail(&self, object_id: i64) -> Result<Option<CachedTableDetail>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let obj: Option<CachedObject> = conn
             .query_row(
                 "SELECT id, data_source_id, catalog_name, schema_name, object_name,
@@ -713,7 +817,7 @@ impl CatalogStore {
         limit: usize,
     ) -> Result<Vec<CatalogSearchHit>> {
         let trimmed = query.trim();
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         if trimmed.is_empty() {
             let ds_s = ds_filter.map(|id| id.to_string());
             let mut stmt = conn
@@ -781,7 +885,9 @@ impl CatalogStore {
             .map_err(storage_err("begin forget_schema"))?;
         tx.execute(
             "DELETE FROM catalog_fts
-             WHERE data_source_id = ?1 AND schema_name = ?2",
+             WHERE rowid IN (
+                 SELECT id FROM db_objects WHERE data_source_id = ?1 AND schema_name = ?2
+             )",
             params![ds, schema_name],
         )
         .map_err(storage_err("delete fts schema"))?;
@@ -813,7 +919,10 @@ impl CatalogStore {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err("begin forget_ds"))?;
         tx.execute(
-            "DELETE FROM catalog_fts WHERE data_source_id = ?1",
+            "DELETE FROM catalog_fts
+             WHERE rowid IN (
+                 SELECT id FROM db_objects WHERE data_source_id = ?1
+             )",
             params![ds],
         )
         .map_err(storage_err("delete fts ds"))?;
@@ -874,7 +983,7 @@ impl CatalogStore {
     /// Lists virtual foreign key relationships for a data source.
     pub fn list_virtual_relations(&self, ds_id: DataSourceId) -> Result<Vec<VirtualRelation>> {
         let ds = ds_id.to_string();
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let mut stmt = conn
             .prepare(
                 "SELECT from_schema, from_table, from_column, to_schema, to_table, to_column
@@ -1105,5 +1214,73 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(hits.len(), 10);
         assert!(elapsed_ms < 50.0, "FTS5 search too slow: {elapsed_ms} ms");
+    }
+
+    #[test]
+    fn list_schemas_recovers_from_db_objects_and_l1_preserves_l2_columns() {
+        let store = CatalogStore::open_in_memory().unwrap();
+        let ds_id = DataSourceId::new();
+
+        // Write an L2 table WITHOUT populating the `schemas` table (simulating interrupted sync).
+        let id = store
+            .upsert_table_detail(&ObjectDetailRecord {
+                ds_id,
+                catalog_name: "",
+                schema_name: "esb_main",
+                name: "tr_saleshead",
+                kind: ObjectKind::Table,
+                row_estimate: Some(500),
+                comment: None,
+                ddl_source: Some("CREATE TABLE tr_saleshead (id BIGINT);"),
+                level: IntrospectionLevel::Level2,
+                columns: &[CachedColumn {
+                    ordinal: 1,
+                    name: "sales_num".into(),
+                    data_type: "VARCHAR".into(),
+                    nullable: false,
+                    primary_key: false,
+                    default_expr: None,
+                    is_generated: false,
+                    comment: None,
+                }],
+                indexes: &[],
+                foreign_keys: &[],
+            })
+            .unwrap();
+
+        // Fallback recovers `esb_main` immediately!
+        let schemas = store.list_schemas(ds_id).unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].schema_name, "esb_main");
+
+        // Subsequent L1 refresh must preserve existing L2 level, columns, and FTS column hits.
+        store
+            .upsert_table_details_batch(&[ObjectDetailRecord {
+                ds_id,
+                catalog_name: "",
+                schema_name: "esb_main",
+                name: "tr_saleshead",
+                kind: ObjectKind::Table,
+                row_estimate: Some(600),
+                comment: None,
+                ddl_source: None,
+                level: IntrospectionLevel::Level1,
+                columns: &[],
+                indexes: &[],
+                foreign_keys: &[],
+            }])
+            .unwrap();
+
+        let detail = store.get_table_detail(id).unwrap().unwrap();
+        assert_eq!(detail.object.level, IntrospectionLevel::Level2);
+        assert_eq!(detail.object.row_estimate, Some(600));
+        assert_eq!(detail.columns.len(), 1);
+        assert_eq!(
+            store
+                .search_objects("sales_num", Some(ds_id), 10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

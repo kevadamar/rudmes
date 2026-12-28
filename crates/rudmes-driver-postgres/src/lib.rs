@@ -858,6 +858,58 @@ impl CatalogIntrospector for PostgresIntrospector {
         })
     }
 
+    async fn list_all_objects_l1(
+        &self,
+        session: &dyn SessionHandle,
+    ) -> Result<Option<Vec<ObjectSummary>>> {
+        let sql = "
+            SELECT n.nspname, c.relname, c.relkind::text, GREATEST(c.reltuples::bigint, 0) AS est,
+                   obj_description(c.oid, 'pg_class')
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname NOT LIKE 'pg_toast%'
+              AND n.nspname NOT LIKE 'pg_temp%'
+              AND n.nspname <> 'information_schema'
+              AND n.nspname <> 'pg_catalog'
+              AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+            ORDER BY n.nspname, c.relkind, c.relname";
+        let res = session.execute(sql, &[]).await?;
+        let mut out = Vec::with_capacity(res.rows.len());
+        for r in res.rows {
+            let schema_name = r
+                .first()
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let name = r
+                .get(1)
+                .map(SqlValue::to_display_string)
+                .unwrap_or_default();
+            let kind = match r.get(2).map(SqlValue::to_display_string).as_deref() {
+                Some("v") => ObjectKind::View,
+                Some("m") => ObjectKind::MaterializedView,
+                Some("S") => ObjectKind::Sequence,
+                _ => ObjectKind::Table,
+            };
+            let row_estimate = r.get(3).and_then(|v| match v {
+                SqlValue::I64(n) => Some(*n),
+                _ => None,
+            });
+            let comment = r
+                .get(4)
+                .filter(|v| !v.is_null())
+                .map(SqlValue::to_display_string);
+            out.push(ObjectSummary {
+                catalog_name: String::new(),
+                schema_name,
+                name,
+                kind,
+                row_estimate,
+                comment,
+            });
+        }
+        Ok(Some(out))
+    }
+
     async fn introspect_schema_bulk(
         &self,
         session: &dyn SessionHandle,

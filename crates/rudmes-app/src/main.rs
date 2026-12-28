@@ -1005,6 +1005,10 @@ fn main() -> Result<()> {
                         SessionState::Ready | SessionState::Executing | SessionState::InTransaction
                     )
                 }),
+                is_ds_introspecting: {
+                    let o = introspector_for_hooks.clone();
+                    Arc::new(move |id| o.as_ref().is_some_and(|orch| orch.is_in_flight(id)))
+                },
                 list_services: Arc::new(move || {
                     mgr_svc
                         .session_snapshots()
@@ -1121,7 +1125,7 @@ fn main() -> Result<()> {
                         },
                     );
                 }),
-                refresh_datasource: intro_ref.map(|orch| {
+                refresh_datasource: intro_ref.clone().map(|orch| {
                     let hook: rudmes_ui::shell::RefreshDataSourceHook =
                         Arc::new(move |cfg, done, cx| {
                             let mgr = mgr_ref.clone();
@@ -1167,6 +1171,54 @@ fn main() -> Result<()> {
                                             ds_name: ds_name.clone(),
                                             ok: false,
                                             message: format!("Refresh '{ds_name}' failed: {err}"),
+                                        },
+                                    };
+                                    cx.update(|cx| done(payload, cx));
+                                },
+                            );
+                        });
+                    hook
+                }),
+                introspect_schema: intro_ref.map(|orch| {
+                    let mgr_schema = manager_for_hooks.clone();
+                    let br_schema = bridge_for_hooks.clone();
+                    let hook: rudmes_ui::shell::IntrospectSchemaHook =
+                        Arc::new(move |cfg, schema_name, done, cx| {
+                            let mgr = mgr_schema.clone();
+                            let orch = orch.clone();
+                            let ds_id = cfg.id;
+                            let ds_name = cfg.name.clone();
+                            let s_for_msg = schema_name.clone();
+                            br_schema.spawn_to_gpui(
+                                cx,
+                                move |_| async move {
+                                    let session = mgr.ensure_connected(&cfg, None).await?;
+                                    let driver = mgr.driver(cfg.dialect)?;
+                                    orch.introspect_schema(
+                                        &cfg,
+                                        driver.as_ref(),
+                                        session.as_ref(),
+                                        &schema_name,
+                                    )
+                                    .await
+                                },
+                                move |res, cx| {
+                                    let payload = match res {
+                                        Ok(count) => RefreshResult {
+                                            ds_id,
+                                            ds_name: ds_name.clone(),
+                                            ok: true,
+                                            message: format!(
+                                                "Loaded schema '{s_for_msg}' ({count} objects)"
+                                            ),
+                                        },
+                                        Err(err) => RefreshResult {
+                                            ds_id,
+                                            ds_name: ds_name.clone(),
+                                            ok: false,
+                                            message: format!(
+                                                "Schema '{s_for_msg}' detail load failed: {err}"
+                                            ),
                                         },
                                     };
                                     cx.update(|cx| done(payload, cx));

@@ -147,6 +147,16 @@ pub trait CatalogIntrospector: Send + Sync {
         level: IntrospectionLevel,
     ) -> Result<TableDetailInfo>;
 
+    /// Fast server-wide Level-1 object discovery returning all tables/views across all
+    /// non-system schemas in **one single SQL query** (avoiding 200+ round-trips on large
+    /// multi-tenant servers). Returning `Ok(None)` falls back to per-schema [`Self::list_objects`].
+    async fn list_all_objects_l1(
+        &self,
+        _session: &dyn SessionHandle,
+    ) -> Result<Option<Vec<ObjectSummary>>> {
+        Ok(None)
+    }
+
     /// Bulk schema-wide introspection returning full [`TableDetailInfo`] for all tables/views
     /// in `schema` using a few schema-level metadata queries (instead of `3 × N` per-table
     /// round-trips). Returning `Ok(None)` falls back to per-object [`Self::introspect_object`].

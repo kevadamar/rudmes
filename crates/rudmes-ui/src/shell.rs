@@ -122,6 +122,9 @@ pub type TestConnectionHook = Arc<
 >;
 pub type RefreshDataSourceHook =
     Arc<dyn Fn(DataSourceConfig, Box<dyn FnOnce(RefreshResult, &mut App) + 'static>, &mut App)>;
+pub type IntrospectSchemaHook = Arc<
+    dyn Fn(DataSourceConfig, String, Box<dyn FnOnce(RefreshResult, &mut App) + 'static>, &mut App),
+>;
 pub type SeedDemoDbHook =
     Arc<dyn Fn(Box<dyn FnOnce(Result<DataSourceConfig, String>, &mut App) + 'static>, &mut App)>;
 pub type ExecuteSqlHook = Arc<
@@ -179,6 +182,7 @@ pub struct ShellHooks {
     pub reclaim_memory: Arc<dyn Fn() + Send + Sync>,
     pub active_connections: Arc<dyn Fn() -> usize + Send + Sync>,
     pub is_ds_connected: Arc<dyn Fn(DataSourceId) -> bool + Send + Sync>,
+    pub is_ds_introspecting: Arc<dyn Fn(DataSourceId) -> bool + Send + Sync>,
     pub list_services: Arc<dyn Fn() -> Vec<ServiceRow> + Send + Sync>,
     pub uncommitted_tx_count: Arc<dyn Fn() -> usize + Send + Sync>,
     pub request_quit: Arc<dyn Fn(&mut App) + Send + Sync>,
@@ -188,6 +192,7 @@ pub struct ShellHooks {
     pub delete_datasource: Arc<dyn Fn(DataSourceId) -> Result<(), String> + Send + Sync>,
     pub test_connection: TestConnectionHook,
     pub refresh_datasource: Option<RefreshDataSourceHook>,
+    pub introspect_schema: Option<IntrospectSchemaHook>,
     pub seed_demo_db: Option<SeedDemoDbHook>,
     pub execute_sql: Option<ExecuteSqlHook>,
     pub fetch_store: Option<FetchStoreHook>,
@@ -221,6 +226,7 @@ impl Default for ShellHooks {
             reclaim_memory: Arc::new(|| {}),
             active_connections: Arc::new(|| 0),
             is_ds_connected: Arc::new(|_| false),
+            is_ds_introspecting: Arc::new(|_| false),
             list_services: Arc::new(Vec::new),
             uncommitted_tx_count: Arc::new(|| 0),
             request_quit: Arc::new(|cx| cx.quit()),
@@ -236,6 +242,7 @@ impl Default for ShellHooks {
                 });
             }),
             refresh_datasource: None,
+            introspect_schema: None,
             seed_demo_db: None,
             execute_sql: None,
             fetch_store: None,
@@ -437,6 +444,18 @@ impl WorkspaceShell {
             })),
             on_select_object: None,
             is_connected: Some(hooks.is_ds_connected.clone()),
+            is_introspecting: Some(hooks.is_ds_introspecting.clone()),
+            on_expand_schema: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |cfg, schema_name, cx| {
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.trigger_lazy_schema_introspect(cfg, schema_name, cx);
+                        });
+                    });
+                }
+            })),
         };
 
         let services_callbacks = ServicesCallbacks {
@@ -1407,6 +1426,43 @@ impl WorkspaceShell {
         }
     }
 
+    fn trigger_lazy_schema_introspect(
+        &mut self,
+        cfg: DataSourceConfig,
+        schema_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hook) = self.hooks.introspect_schema.clone() else {
+            return;
+        };
+        let ds_id = cfg.id;
+        let schema_done = schema_name.clone();
+        self.explorer.update(cx, |e, cx| {
+            e.set_schema_syncing(ds_id, &schema_name, true, cx)
+        });
+        let weak = cx.weak_entity();
+        hook(
+            cfg,
+            schema_name,
+            Box::new(move |res, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.explorer.update(cx, |e, cx| {
+                        e.set_schema_syncing(ds_id, &schema_done, false, cx);
+                        if res.ok {
+                            e.reload_catalog(cx);
+                        }
+                    });
+                    if res.ok {
+                        this.set_notice(res.message, cx);
+                    } else {
+                        this.push_log(OutputLevel::Warn, res.message);
+                    }
+                });
+            }),
+            cx,
+        );
+    }
+
     fn run_explain(
         &mut self,
         sql: String,
@@ -2147,14 +2203,22 @@ impl WorkspaceShell {
             self.set_notice("Introspection driver hook not configured", cx);
             return;
         };
+        let ds_id = config.id;
+        self.explorer
+            .update(cx, |e, cx| e.set_ds_syncing(ds_id, true, cx));
         self.set_notice(format!("Introspecting '{}'…", config.name), cx);
         let weak = cx.weak_entity();
         hook(
             config,
             Box::new(move |res, cx| {
                 let _ = weak.update(cx, |this, cx| {
+                    this.explorer.update(cx, |e, cx| {
+                        e.set_ds_syncing(ds_id, false, cx);
+                        if res.ok {
+                            e.reload_catalog(cx);
+                        }
+                    });
                     if res.ok {
-                        this.explorer.update(cx, |e, cx| e.reload_catalog(cx));
                         this.push_log(OutputLevel::Info, res.message.clone());
                     } else {
                         this.push_log(OutputLevel::Error, res.message.clone());

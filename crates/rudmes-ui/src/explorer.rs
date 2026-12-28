@@ -15,7 +15,7 @@ use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::theme::ActiveTheme as _;
 use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
 use regex::Regex;
-use rudmes_core::{DataSourceConfig, DataSourceId, EnvironmentTag, ObjectKind};
+use rudmes_core::{DataSourceConfig, DataSourceId, EnvironmentTag, IntrospectionLevel, ObjectKind};
 use rudmes_storage::{CachedObject, CatalogStore, DataSourceScope};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
@@ -37,6 +37,7 @@ pub enum ExplorerRow {
         expanded: bool,
         object_count: u64,
         connected: bool,
+        introspecting: bool,
     },
     Schema {
         ds_id: DataSourceId,
@@ -45,6 +46,8 @@ pub enum ExplorerRow {
         depth: usize,
         expanded: bool,
         hidden: bool,
+        level: IntrospectionLevel,
+        syncing: bool,
     },
     Object {
         object: CachedObject,
@@ -64,6 +67,7 @@ pub type JumpToDataCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
 pub type GenerateSelectCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
 pub type ModifyTableCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
 pub type IsConnectedCb = Arc<dyn Fn(DataSourceId) -> bool + Send + Sync>;
+pub type ExpandSchemaCb = Rc<dyn Fn(DataSourceConfig, String, &mut App)>;
 
 /// Callback bundle wired by [`crate::WorkspaceShell`] for Explorer actions.
 #[derive(Clone, Default)]
@@ -80,6 +84,8 @@ pub struct ExplorerCallbacks {
     pub on_modify_table: Option<ModifyTableCb>,
     pub on_select_object: Option<SelectObjectCb>,
     pub is_connected: Option<IsConnectedCb>,
+    pub is_introspecting: Option<IsConnectedCb>,
+    pub on_expand_schema: Option<ExpandSchemaCb>,
 }
 
 impl std::fmt::Debug for ExplorerCallbacks {
@@ -96,6 +102,8 @@ pub struct ExplorerPanel {
     expanded_folders: HashSet<String>,
     expanded_ds: HashSet<DataSourceId>,
     expanded_schemas: HashSet<(DataSourceId, String)>,
+    syncing_ds: HashSet<DataSourceId>,
+    syncing_schemas: HashSet<(DataSourceId, String)>,
     show_hidden_schemas: bool,
     filter_input: Entity<InputState>,
     filter_text: String,
@@ -139,6 +147,8 @@ impl ExplorerPanel {
             expanded_folders: HashSet::new(),
             expanded_ds: HashSet::new(),
             expanded_schemas: HashSet::new(),
+            syncing_ds: HashSet::new(),
+            syncing_schemas: HashSet::new(),
             show_hidden_schemas: false,
             filter_input,
             filter_text: String::new(),
@@ -169,6 +179,40 @@ impl ExplorerPanel {
     pub fn reload_catalog(&mut self, cx: &mut Context<Self>) {
         self.rebuild_rows();
         cx.notify();
+    }
+
+    /// Marks a data source as actively introspecting so the `Syncing…` badge
+    /// updates immediately without waiting for the background worker to start.
+    pub fn set_ds_syncing(&mut self, ds_id: DataSourceId, syncing: bool, cx: &mut Context<Self>) {
+        let changed = if syncing {
+            self.syncing_ds.insert(ds_id)
+        } else {
+            self.syncing_ds.remove(&ds_id)
+        };
+        if changed {
+            self.rebuild_rows();
+            cx.notify();
+        }
+    }
+
+    /// Marks an individual schema as loading Level-2 metadata on demand.
+    pub fn set_schema_syncing(
+        &mut self,
+        ds_id: DataSourceId,
+        schema_name: &str,
+        syncing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (ds_id, schema_name.to_string());
+        let changed = if syncing {
+            self.syncing_schemas.insert(key)
+        } else {
+            self.syncing_schemas.remove(&key)
+        };
+        if changed {
+            self.rebuild_rows();
+            cx.notify();
+        }
     }
 
     /// Filters and focuses an object matching `name` from the active SQL editor (`P2-15`).
@@ -241,6 +285,12 @@ impl ExplorerPanel {
                     .is_connected
                     .as_ref()
                     .is_some_and(|f| f(ds_id));
+                let introspecting = self.syncing_ds.contains(&ds_id)
+                    || self
+                        .callbacks
+                        .is_introspecting
+                        .as_ref()
+                        .is_some_and(|f| f(ds_id));
 
                 out.push(ExplorerRow::DataSource {
                     scope,
@@ -249,6 +299,7 @@ impl ExplorerPanel {
                     expanded,
                     object_count,
                     connected,
+                    introspecting,
                 });
 
                 if !expanded {
@@ -258,6 +309,46 @@ impl ExplorerPanel {
                     continue;
                 };
                 let schemas = catalog.list_schemas(ds_id).unwrap_or_default();
+
+                // When filtering, issue ONE bounded query per data source instead of N
+                // per-schema SQLite queries on every keystroke.
+                let filtered_by_schema: Option<BTreeMap<String, Vec<CachedObject>>> =
+                    if let Some(ref re) = regex {
+                        let trimmed = self.filter_text.trim();
+                        let plain_substr = (!trimmed.contains(|c: char| {
+                            matches!(
+                                c,
+                                '.' | '*'
+                                    | '+'
+                                    | '?'
+                                    | '['
+                                    | ']'
+                                    | '('
+                                    | ')'
+                                    | '|'
+                                    | '^'
+                                    | '$'
+                                    | '\\'
+                            )
+                        }))
+                        .then_some(trimmed);
+                        let matched = catalog
+                            .list_objects(ds_id, None, plain_substr, 1_500)
+                            .unwrap_or_default();
+                        let mut grouped: BTreeMap<String, Vec<CachedObject>> = BTreeMap::new();
+                        for obj in matched {
+                            if re.is_match(&obj.name) {
+                                grouped
+                                    .entry(obj.schema_name.clone())
+                                    .or_default()
+                                    .push(obj);
+                            }
+                        }
+                        Some(grouped)
+                    } else {
+                        None
+                    };
+
                 for s in schemas {
                     if s.hidden && !self.show_hidden_schemas {
                         continue;
@@ -267,16 +358,12 @@ impl ExplorerPanel {
                         .contains(&(ds_id, s.schema_name.clone()))
                         || regex.is_some();
 
-                    let objs = if schema_expanded {
+                    let objs = if let Some(ref grouped) = filtered_by_schema {
+                        grouped.get(&s.schema_name).cloned().unwrap_or_default()
+                    } else if schema_expanded {
                         catalog
                             .list_objects(ds_id, Some(&s.schema_name), None, 2000)
                             .unwrap_or_default()
-                            .into_iter()
-                            .filter(|o| match &regex {
-                                Some(re) => re.is_match(&o.name),
-                                None => true,
-                            })
-                            .collect::<Vec<_>>()
                     } else {
                         Vec::new()
                     };
@@ -285,6 +372,10 @@ impl ExplorerPanel {
                         continue;
                     }
 
+                    let syncing = self
+                        .syncing_schemas
+                        .contains(&(ds_id, s.schema_name.clone()));
+
                     out.push(ExplorerRow::Schema {
                         ds_id,
                         config: Box::new(cfg.clone()),
@@ -292,6 +383,8 @@ impl ExplorerPanel {
                         depth: base_depth + 1,
                         expanded: schema_expanded,
                         hidden: s.hidden,
+                        level: s.level,
+                        syncing,
                     });
 
                     if schema_expanded {
@@ -333,10 +426,26 @@ impl ExplorerPanel {
         cx.notify();
     }
 
-    fn toggle_schema(&mut self, ds_id: DataSourceId, schema_name: &str, cx: &mut Context<Self>) {
+    fn toggle_schema(
+        &mut self,
+        ds_id: DataSourceId,
+        cfg: DataSourceConfig,
+        schema_name: &str,
+        level: IntrospectionLevel,
+        cx: &mut Context<Self>,
+    ) {
         let key = (ds_id, schema_name.to_string());
-        if !self.expanded_schemas.remove(&key) {
+        let now_expanded = if !self.expanded_schemas.remove(&key) {
             self.expanded_schemas.insert(key);
+            true
+        } else {
+            false
+        };
+        if now_expanded
+            && matches!(level, IntrospectionLevel::Level1)
+            && let Some(cb) = self.callbacks.on_expand_schema.clone()
+        {
+            cb(cfg, schema_name.to_string(), cx);
         }
         self.rebuild_rows();
         cx.notify();
@@ -449,6 +558,7 @@ impl ExplorerPanel {
                 expanded,
                 object_count,
                 connected,
+                introspecting,
             } => {
                 let ds_id = config.id;
                 let chevron = if expanded {
@@ -595,6 +705,19 @@ impl ExplorerPanel {
                             .ml_auto()
                             .items_center()
                             .gap_0p5()
+                            .when(introspecting, |this| {
+                                this.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(theme.muted)
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.primary)
+                                        .mr_0p5()
+                                        .child("Syncing…"),
+                                )
+                            })
                             .when(object_count > 0, |this| {
                                 this.child(
                                     div()
@@ -654,6 +777,8 @@ impl ExplorerPanel {
                 depth,
                 expanded,
                 hidden,
+                level,
+                syncing,
             } => {
                 let chevron = if expanded {
                     "icons/chevron-down.svg"
@@ -661,6 +786,7 @@ impl ExplorerPanel {
                     "icons/chevron-right.svg"
                 };
                 let sc = schema_name.clone();
+                let cfg_click = (*config).clone();
                 let sc_forget = schema_name.clone();
                 let sc_menu = schema_name.clone();
                 let cfg_menu = (*config).clone();
@@ -681,7 +807,7 @@ impl ExplorerPanel {
                     .cursor_pointer()
                     .hover(|s| s.bg(hover_bg))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_schema(ds_id, &sc, cx);
+                        this.toggle_schema(ds_id, cfg_click.clone(), &sc, level, cx);
                     }))
                     .context_menu(move |menu, _, _| {
                         let cfg_con = cfg_menu.clone();
@@ -752,8 +878,21 @@ impl ExplorerPanel {
                             .text_xs()
                             .font_family(mono)
                             .text_color(if hidden { muted } else { fg })
+                            .truncate()
                             .child(schema_name),
                     )
+                    .when(syncing, |this| {
+                        this.child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(theme.muted)
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.primary)
+                                .child("Loading…"),
+                        )
+                    })
                     .child(
                         Button::new(SharedString::from(format!("exp-forget-{ix}")))
                             .ghost()

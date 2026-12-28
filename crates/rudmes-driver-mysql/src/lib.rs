@@ -699,6 +699,57 @@ impl CatalogIntrospector for MySqlIntrospector {
         })
     }
 
+    async fn list_all_objects_l1(
+        &self,
+        session: &dyn SessionHandle,
+    ) -> Result<Option<Vec<ObjectSummary>>> {
+        let res = session
+            .execute(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS, TABLE_COMMENT
+                 FROM information_schema.TABLES
+                 WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+                 ORDER BY TABLE_SCHEMA, TABLE_TYPE, TABLE_NAME",
+                &[],
+            )
+            .await?;
+        let out = res
+            .rows
+            .into_iter()
+            .map(|r| {
+                let schema_name = r
+                    .first()
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default();
+                let name = r
+                    .get(1)
+                    .map(SqlValue::to_display_string)
+                    .unwrap_or_default();
+                let kind = match r.get(2).map(SqlValue::to_display_string).as_deref() {
+                    Some("VIEW") => ObjectKind::View,
+                    _ => ObjectKind::Table,
+                };
+                let row_estimate = r.get(3).and_then(|v| match v {
+                    SqlValue::I64(n) => Some(*n),
+                    _ => None,
+                });
+                let comment = r
+                    .get(4)
+                    .filter(|v| !v.is_null())
+                    .map(SqlValue::to_display_string)
+                    .filter(|s| !s.is_empty());
+                ObjectSummary {
+                    catalog_name: String::new(),
+                    schema_name,
+                    name,
+                    kind,
+                    row_estimate,
+                    comment,
+                }
+            })
+            .collect();
+        Ok(Some(out))
+    }
+
     async fn introspect_schema_bulk(
         &self,
         session: &dyn SessionHandle,
