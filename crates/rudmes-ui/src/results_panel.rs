@@ -124,12 +124,24 @@ impl ResultsPanel {
 
     /// Inserts or replaces an unpinned result tab (respects pinned tabs!).
     /// Returns the assigned tab ID so streamed continuation batches target it accurately.
-    pub fn push_result(&mut self, mut tab: ResultTab, cx: &mut Context<Self>) -> u64 {
+    pub fn push_result(&mut self, tab: ResultTab, cx: &mut Context<Self>) -> u64 {
+        self.push_result_with_mode(tab, true, cx)
+    }
+
+    /// Inserts a result tab; when `reuse_unpinned` is `false` (used for statements `#2..N`
+    /// of a multi-statement selection or script), opens a dedicated new tab so earlier
+    /// result sets from the same run are preserved side by side just like DataGrip.
+    pub fn push_result_with_mode(
+        &mut self,
+        mut tab: ResultTab,
+        reuse_unpinned: bool,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let assigned_id = self.next_id;
         tab.id = assigned_id;
         self.next_id += 1;
 
-        if let Some(pos) = self.tabs.iter().position(|t| !t.pinned) {
+        if reuse_unpinned && let Some(pos) = self.tabs.iter().position(|t| !t.pinned) {
             self.tabs[pos] = tab;
             self.active_ix = pos;
         } else {

@@ -1563,22 +1563,24 @@ impl WorkspaceShell {
         tab_id: String,
         raw_sql: String,
         ds: DataSourceConfig,
-        entire_script: bool,
+        _entire_script: bool,
         param_vals: HashMap<String, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(exec_hook) = self.hooks.execute_sql.clone() else {
+        if self.hooks.execute_sql.is_none() {
             return;
-        };
+        }
 
-        let stmts: Vec<String> = if entire_script {
-            split_statements(&raw_sql, ds.dialect)
-                .into_iter()
-                .map(|s| s.sql)
-                .collect()
-        } else {
-            vec![raw_sql]
-        };
+        // Always split through `split_statements` so multi-statement selections
+        // (e.g. highlighting 2+ queries and pressing `⌘↩`) execute sequentially
+        // just like full scripts in DataGrip, while single expressions still fall back cleanly.
+        let mut stmts: Vec<String> = split_statements(&raw_sql, ds.dialect)
+            .into_iter()
+            .map(|s| s.sql)
+            .collect();
+        if stmts.is_empty() && !raw_sql.trim().is_empty() {
+            stmts.push(raw_sql.trim().to_string());
+        }
         if stmts.is_empty() {
             return;
         }
@@ -1587,120 +1589,184 @@ impl WorkspaceShell {
             con.update(cx, |c, cx| c.set_running(true, cx));
         }
 
+        self.dispatch_statement_at(tab_id, Rc::new(stmts), 0, ds, Rc::new(param_vals), cx);
+    }
+
+    /// Executes statements strictly sequentially (stmt N completes before stmt N+1 starts,
+    /// halting on error), opening a separate Results tab for each statement in a multi-statement run.
+    fn dispatch_statement_at(
+        &mut self,
+        tab_id: String,
+        stmts: Rc<Vec<String>>,
+        idx: usize,
+        ds: DataSourceConfig,
+        param_vals: Rc<HashMap<String, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(exec_hook) = self.hooks.execute_sql.clone() else {
+            return;
+        };
+        let Some(stmt_sql) = stmts.get(idx).cloned() else {
+            if let Some(con) = self.find_console(&tab_id) {
+                con.update(cx, |c, cx| c.set_running(false, cx));
+            }
+            return;
+        };
+
+        let (bound_sql, bound_vals) = if param_vals.is_empty() {
+            (stmt_sql, Vec::new())
+        } else {
+            bind_parameters(&stmt_sql, ds.dialect, &param_vals)
+        };
         let total = stmts.len();
-        for (idx, stmt_sql) in stmts.into_iter().enumerate() {
-            let (bound_sql, bound_vals) = if param_vals.is_empty() {
-                (stmt_sql, Vec::new())
-            } else {
-                bind_parameters(&stmt_sql, ds.dialect, &param_vals)
-            };
-            let is_last = idx + 1 == total;
-            let weak = cx.weak_entity();
-            let tid = tab_id.clone();
-            let ds_c = ds.clone();
-            let bound_vals_for_tab = bound_vals.clone();
-            let stream_tab_id = Rc::new(std::cell::Cell::new(None::<u64>));
-            let streamed_rows = Rc::new(std::cell::Cell::new(0usize));
+        let reuse_unpinned = idx == 0;
+        let weak = cx.weak_entity();
+        let tid = tab_id.clone();
+        let ds_c = ds.clone();
+        let bound_vals_for_tab = bound_vals.clone();
+        let stream_tab_id = Rc::new(std::cell::Cell::new(None::<u64>));
+        let streamed_rows = Rc::new(std::cell::Cell::new(0usize));
 
-            exec_hook(
-                ds_c.clone(),
-                bound_sql.clone(),
-                bound_vals,
-                Box::new(move |outcome, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        let chunk_len = outcome.rows.len();
-                        if outcome.is_append
-                            && let Some(existing_tab) = stream_tab_id.get()
-                        {
-                            if chunk_len > 0 || outcome.is_done {
-                                streamed_rows.set(streamed_rows.get().saturating_add(chunk_len));
-                                this.results.update(cx, |r, cx| {
-                                    r.append_batch_to_tab(
-                                        existing_tab,
-                                        outcome.rows,
-                                        outcome.exec_ms,
-                                        outcome.fetch_ms,
-                                        outcome.affected_rows,
-                                        cx,
-                                    );
-                                });
-                            }
-                        } else {
-                            streamed_rows.set(chunk_len);
-                            let tab = ResultTab {
-                                id: 0,
-                                title: outcome.title.clone(),
-                                pinned: false,
-                                sql_preview: outcome.sql.clone(),
-                                data_source: Some(ds_c.clone()),
-                                bound_params: bound_vals_for_tab.clone(),
-                                refreshing: !outcome.is_done,
-                                columns: outcome.columns,
-                                rows: outcome.rows,
-                                affected_rows: outcome.affected_rows,
-                                exec_ms: outcome.exec_ms,
-                                fetch_ms: outcome.fetch_ms,
-                                error: outcome.error.clone(),
-                                error_location: outcome.error_location,
-                                source_tab_id: Some(tid.clone()),
-                            };
-                            let assigned = this.results.update(cx, |r, cx| r.push_result(tab, cx));
-                            stream_tab_id.set(Some(assigned));
-                        }
-
-                        if !outcome.is_done {
-                            return;
-                        }
-                        if let Some(existing_tab) = stream_tab_id.get() {
-                            this.results
-                                .update(cx, |r, cx| r.set_tab_refreshing(existing_tab, false, cx));
-                        }
-
-                        let status = if outcome.error.is_none() {
-                            "ok"
-                        } else {
-                            "error"
-                        };
-                        if let Some(hist) = &this.hooks.history_store {
-                            let _ = hist.record_execution(&rudmes_storage::ExecutionLogRecord {
-                                ds_id: ds_c.id,
-                                ds_name: &ds_c.name,
-                                raw_sql: &outcome.sql,
-                                scrub_literals: ds_c.disable_literal_history,
-                                status,
-                                duration_ms: outcome.exec_ms,
-                                row_count: outcome
-                                    .affected_rows
-                                    .map(|n| n as i64)
-                                    .or(Some(streamed_rows.get() as i64)),
-                                error_message: outcome.error.as_deref(),
+        exec_hook(
+            ds_c.clone(),
+            bound_sql.clone(),
+            bound_vals,
+            Box::new(move |outcome, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    let chunk_len = outcome.rows.len();
+                    if outcome.is_append
+                        && let Some(existing_tab) = stream_tab_id.get()
+                    {
+                        if chunk_len > 0 || outcome.is_done {
+                            streamed_rows.set(streamed_rows.get().saturating_add(chunk_len));
+                            this.results.update(cx, |r, cx| {
+                                r.append_batch_to_tab(
+                                    existing_tab,
+                                    outcome.rows,
+                                    outcome.exec_ms,
+                                    outcome.fetch_ms,
+                                    outcome.affected_rows,
+                                    cx,
+                                );
                             });
                         }
-                        this.history.update(cx, |h, cx| h.reload(cx));
+                    } else {
+                        streamed_rows.set(chunk_len);
+                        let tab = ResultTab {
+                            id: 0,
+                            title: outcome.title.clone(),
+                            pinned: false,
+                            sql_preview: outcome.sql.clone(),
+                            data_source: Some(ds_c.clone()),
+                            bound_params: bound_vals_for_tab.clone(),
+                            refreshing: !outcome.is_done,
+                            columns: outcome.columns,
+                            rows: outcome.rows,
+                            affected_rows: outcome.affected_rows,
+                            exec_ms: outcome.exec_ms,
+                            fetch_ms: outcome.fetch_ms,
+                            error: outcome.error.clone(),
+                            error_location: outcome.error_location,
+                            source_tab_id: Some(tid.clone()),
+                        };
+                        let assigned = this
+                            .results
+                            .update(cx, |r, cx| r.push_result_with_mode(tab, reuse_unpinned, cx));
+                        stream_tab_id.set(Some(assigned));
+                    }
 
-                        if is_last && let Some(con) = this.find_console(&tid) {
+                    if !outcome.is_done {
+                        return;
+                    }
+                    if let Some(existing_tab) = stream_tab_id.get() {
+                        this.results
+                            .update(cx, |r, cx| r.set_tab_refreshing(existing_tab, false, cx));
+                    }
+
+                    let status = if outcome.error.is_none() {
+                        "ok"
+                    } else {
+                        "error"
+                    };
+                    if let Some(hist) = &this.hooks.history_store {
+                        let _ = hist.record_execution(&rudmes_storage::ExecutionLogRecord {
+                            ds_id: ds_c.id,
+                            ds_name: &ds_c.name,
+                            raw_sql: &outcome.sql,
+                            scrub_literals: ds_c.disable_literal_history,
+                            status,
+                            duration_ms: outcome.exec_ms,
+                            row_count: outcome
+                                .affected_rows
+                                .map(|n| n as i64)
+                                .or(Some(streamed_rows.get() as i64)),
+                            error_message: outcome.error.as_deref(),
+                        });
+                    }
+                    this.history.update(cx, |h, cx| h.reload(cx));
+
+                    if let Some(err) = outcome.error {
+                        if let Some(con) = this.find_console(&tid) {
                             con.update(cx, |c, cx| c.set_running(false, cx));
                         }
-                        if let Some(err) = outcome.error {
-                            this.push_log(OutputLevel::Error, err.clone());
-                            this.status_message = SharedString::from(err);
+                        let msg = if total > 1 {
+                            format!("Stopped at statement {}/{total}: {err}", idx + 1)
                         } else {
-                            this.set_notice(
-                                format!(
-                                    "Executed in {:.1} ms ({} rows)",
-                                    outcome.exec_ms,
-                                    streamed_rows.get()
-                                ),
-                                cx,
-                            );
-                        }
+                            err
+                        };
+                        this.push_log(OutputLevel::Error, msg.clone());
+                        this.status_message = SharedString::from(msg);
                         this.refresh_services(cx);
                         this.refresh_telemetry(cx);
-                    });
-                }),
-                cx,
-            );
-        }
+                        return;
+                    }
+
+                    if idx + 1 < total {
+                        let next_idx = idx + 1;
+                        let weak_next = cx.weak_entity();
+                        let tid_next = tid.clone();
+                        let stmts_next = stmts.clone();
+                        let ds_next = ds_c.clone();
+                        let params_next = param_vals.clone();
+                        this.set_notice(format!("Running statement {}/{total}…", next_idx + 1), cx);
+                        cx.defer(move |cx| {
+                            let _ = weak_next.update(cx, |this, cx| {
+                                this.dispatch_statement_at(
+                                    tid_next,
+                                    stmts_next,
+                                    next_idx,
+                                    ds_next,
+                                    params_next,
+                                    cx,
+                                );
+                            });
+                        });
+                        return;
+                    }
+
+                    if let Some(con) = this.find_console(&tid) {
+                        con.update(cx, |c, cx| c.set_running(false, cx));
+                    }
+                    let summary = if total > 1 {
+                        format!(
+                            "Executed {total} statements (last in {:.1} ms, {} rows)",
+                            outcome.exec_ms,
+                            streamed_rows.get()
+                        )
+                    } else {
+                        format!(
+                            "Executed in {:.1} ms ({} rows)",
+                            outcome.exec_ms,
+                            streamed_rows.get()
+                        )
+                    };
+                    this.set_notice(summary, cx);
+                    this.refresh_services(cx);
+                    this.refresh_telemetry(cx);
+                });
+            }),
+            cx,
+        );
     }
 
     fn refresh_result_tab(
@@ -3142,11 +3208,23 @@ impl Render for WorkspaceShell {
                     cx,
                 );
             }))
-            .on_action(cx.listener(|this, _: &ExecuteQuery, _, cx| {
-                this.set_notice("Open a SQL Console (⌘T) to run statements", cx);
+            .on_action(cx.listener(|this, _: &ExecuteQuery, window, cx| {
+                if let Some(con) = this.active_or_last_console() {
+                    window.defer(cx, move |window, cx| {
+                        con.update(cx, |c, cx| c.trigger_run(false, window, cx));
+                    });
+                } else {
+                    this.set_notice("Open a SQL Console (⌘T) to run statements", cx);
+                }
             }))
-            .on_action(cx.listener(|this, _: &RunScript, _, cx| {
-                this.set_notice("Open a SQL Console (⌘T) to run scripts", cx);
+            .on_action(cx.listener(|this, _: &RunScript, window, cx| {
+                if let Some(con) = this.active_or_last_console() {
+                    window.defer(cx, move |window, cx| {
+                        con.update(cx, |c, cx| c.trigger_run(true, window, cx));
+                    });
+                } else {
+                    this.set_notice("Open a SQL Console (⌘T) to run scripts", cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| {
                 if let Some(ds) = this.default_datasource() {

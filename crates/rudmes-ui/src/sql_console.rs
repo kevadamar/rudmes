@@ -22,7 +22,7 @@ use gpui_component::input::{
     CompletionProvider, Editor, EditorState, Enter as EditorEnter, InputEvent, Position, Rope,
 };
 use gpui_component::theme::ActiveTheme as _;
-use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use lsp_types::{
     CompletionContext, CompletionItem as LspCompletionItem, CompletionItemKind, CompletionResponse,
     CompletionTextEdit, InlineCompletionContext, InlineCompletionItem, InlineCompletionResponse,
@@ -265,7 +265,9 @@ pub struct SqlConsolePanel {
     state_store: Option<StateStore>,
     save_gen: Arc<AtomicU64>,
     callbacks: ConsoleCallbacks,
+    last_editor_sig: (std::ops::Range<usize>, usize, usize),
     _sub: Subscription,
+    _obs: Subscription,
 }
 
 impl std::fmt::Debug for SqlConsolePanel {
@@ -316,13 +318,48 @@ impl SqlConsolePanel {
         });
 
         let save_gen = Arc::new(AtomicU64::new(0));
-        let sub = cx.subscribe(&editor, |this, ed, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                let text = ed.read(cx).value().to_string();
-                this.schedule_draft_save(text.clone(), cx);
-                if let Some(cb) = &this.callbacks.on_analyze {
-                    cb(this.tab_id.clone(), text, this.data_source.clone(), cx);
+        let sub = cx.subscribe_in(
+            &editor,
+            window,
+            |this, ed, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        let text = ed.read(cx).value().to_string();
+                        this.schedule_draft_save(text.clone(), cx);
+                        if let Some(cb) = &this.callbacks.on_analyze {
+                            cb(this.tab_id.clone(), text, this.data_source.clone(), cx);
+                        }
+                    }
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        shift,
+                    } => {
+                        // `gpui-component`'s Input consumes `cmd-enter` (secondary Enter) in its
+                        // own key context; defer execution outside `InputBaseState::enter`'s
+                        // mutable borrow to guarantee zero GPUI re-entrancy panics.
+                        let run_script = *shift;
+                        let weak = cx.weak_entity();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.trigger_run(run_script, window, cx);
+                            });
+                        });
+                    }
+                    _ => {}
                 }
+            },
+        );
+
+        let init_sig = {
+            let ed_r = editor.read(cx);
+            (ed_r.selected_range(), ed_r.cursor(), ed_r.value().len())
+        };
+        let obs = cx.observe(&editor, |this, ed, cx| {
+            let ed_r = ed.read(cx);
+            let sig = (ed_r.selected_range(), ed_r.cursor(), ed_r.value().len());
+            if sig != this.last_editor_sig {
+                this.last_editor_sig = sig;
+                cx.notify();
             }
         });
 
@@ -352,7 +389,9 @@ impl SqlConsolePanel {
             state_store,
             save_gen,
             callbacks,
+            last_editor_sig: init_sig,
             _sub: sub,
+            _obs: obs,
         }
     }
 
@@ -566,9 +605,57 @@ impl SqlConsolePanel {
         .detach();
     }
 
-    fn trigger_run(&mut self, entire_script: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Runs selected SQL, statement at caret (with DataGrip-style subquery chooser when
+    /// caret sits inside a subquery/CTE), or the entire script (`⌘⇧↩`).
+    pub fn trigger_run(
+        &mut self,
+        entire_script: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_diagnostics(cx);
-        let sql = self.extract_sql_to_run(entire_script, cx);
+        let (full, selected, cursor) = {
+            let ed = self.editor.read(cx);
+            (
+                ed.value().to_string(),
+                ed.selected_text().to_string(),
+                ed.cursor(),
+            )
+        };
+        if entire_script {
+            if !full.trim().is_empty() {
+                self.dispatch_sql_payload(full, true, window, cx);
+            }
+            return;
+        }
+        if !selected.trim().is_empty() {
+            // Execute ONLY the selected SQL (supports single subquery OR multiple statements).
+            self.dispatch_sql_payload(selected, false, window, cx);
+            return;
+        }
+
+        let dialect = self
+            .data_source
+            .as_ref()
+            .map_or(DialectId::GenericSql, |d| d.dialect);
+        let candidates = rudmes_sql::execution_candidates_at_offset(&full, cursor, dialect);
+        if candidates.len() > 1 {
+            self.open_choose_statement_dialog(candidates, window, cx);
+            return;
+        }
+        let sql = candidates.into_iter().next().map(|c| c.sql).unwrap_or(full);
+        if !sql.trim().is_empty() {
+            self.dispatch_sql_payload(sql, false, window, cx);
+        }
+    }
+
+    fn dispatch_sql_payload(
+        &self,
+        sql: String,
+        entire_script: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if sql.trim().is_empty() {
             return;
         }
@@ -577,6 +664,119 @@ impl SqlConsolePanel {
             let ds = self.data_source.clone();
             cb(tab_id, sql, ds, entire_script, window, cx);
         }
+    }
+
+    fn open_choose_statement_dialog(
+        &self,
+        candidates: Vec<rudmes_sql::ExecutionCandidate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on_run = self.callbacks.on_run_sql.clone();
+        let tab_id = self.tab_id.clone();
+        let ds = self.data_source.clone();
+
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let theme = cx.theme().clone();
+            let is_dark = theme.mode.is_dark();
+            let ink = brutal_ink(is_dark);
+            let mono = theme.mono_font_family.clone();
+
+            dialog
+                .title("Choose Statement to Execute (⌘↩)")
+                .width(px(580.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div().text_xs().text_color(theme.muted_foreground).child(
+                                "Caret is inside a subquery/CTE — pick which SQL scope to run:",
+                            ),
+                        )
+                        .children(candidates.iter().enumerate().map(|(ix, cand)| {
+                            let cb = on_run.clone();
+                            let tid = tab_id.clone();
+                            let ds_c = ds.clone();
+                            let sql_to_run = cand.sql.clone();
+                            let preview_one_line: String =
+                                cand.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                            let preview_trimmed = if preview_one_line.len() > 86 {
+                                let mut cut = 86;
+                                while cut > 0 && !preview_one_line.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                format!("{}…", &preview_one_line[..cut])
+                            } else {
+                                preview_one_line
+                            };
+
+                            h_flex()
+                                .p_2()
+                                .gap_2()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(ink)
+                                .bg(theme.sidebar)
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(theme.foreground)
+                                                .child(cand.label.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(preview_trimmed),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("choose-stmt-{ix}")))
+                                        .when(ix == 0, |b| {
+                                            b.primary()
+                                                .border_2()
+                                                .border_color(ink)
+                                                .shadow(brutal_shadow(is_dark, 2.0))
+                                        })
+                                        .when(ix > 0, |b| b.outline().border_1().border_color(ink))
+                                        .xsmall()
+                                        .icon(Icon::empty().path("icons/play.svg"))
+                                        .label("Run")
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            if let Some(cb) = &cb {
+                                                let cb = cb.clone();
+                                                let tid = tid.clone();
+                                                let sql = sql_to_run.clone();
+                                                let ds_c = ds_c.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    cb(tid, sql, ds_c, false, window, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                        })),
+                )
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("choose-stmt-cancel")
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(|_, w, cx| w.close_dialog(cx)),
+                    ),
+                )
+        });
     }
 
     fn toggle_tx_mode(&mut self, cx: &mut Context<Self>) {
@@ -669,6 +869,67 @@ impl Render for SqlConsolePanel {
         let on_rollback = self.callbacks.on_rollback.clone();
         let ds_for_tx = self.data_source.clone();
         let on_bm = self.callbacks.on_bookmark.clone();
+
+        // DataGrip-style live Run scope label: shows whether `⌘↩` / Run will execute
+        // the active Selection (incl. statement count), the Caret Statement line range,
+        // and how many statements the full Script holds.
+        let dialect = self
+            .data_source
+            .as_ref()
+            .map_or(DialectId::GenericSql, |d| d.dialect);
+        let (run_label, run_tooltip, script_label) = {
+            let ed = self.editor.read(cx);
+            let selected = ed.selected_text().to_string();
+            let full = ed.value().to_string();
+            let all_stmts = rudmes_sql::split_statements(&full, dialect);
+            let script_lbl = if all_stmts.len() > 1 {
+                format!("Script ({})", all_stmts.len())
+            } else {
+                "Script".to_string()
+            };
+            if self.running {
+                (
+                    "Running…".to_string(),
+                    "Query execution in progress".to_string(),
+                    script_lbl,
+                )
+            } else if !selected.trim().is_empty() {
+                let sel_count = rudmes_sql::split_statements(&selected, dialect)
+                    .len()
+                    .max(1);
+                let lbl = if sel_count > 1 {
+                    format!("Run Selection ({sel_count})")
+                } else {
+                    "Run Selection".to_string()
+                };
+                (
+                    lbl,
+                    tooltip_with_shortcut("Execute selected SQL sequentially", SHORTCUT_EXECUTE),
+                    script_lbl,
+                )
+            } else if let Some(stmt) = rudmes_sql::statement_at_offset(&full, ed.cursor(), dialect)
+            {
+                let lbl = if stmt.start_line == stmt.end_line {
+                    format!("Run (L{})", stmt.start_line)
+                } else {
+                    format!("Run (L{}–L{})", stmt.start_line, stmt.end_line)
+                };
+                (
+                    lbl,
+                    tooltip_with_shortcut(
+                        "Execute statement at caret (or choose subquery)",
+                        SHORTCUT_EXECUTE,
+                    ),
+                    script_lbl,
+                )
+            } else {
+                (
+                    "Run".to_string(),
+                    tooltip_with_shortcut("Execute statement or selection", SHORTCUT_EXECUTE),
+                    script_lbl,
+                )
+            }
+        };
 
         v_flex()
             .id(SharedString::from(format!("console-{}", self.tab_id)))
@@ -782,11 +1043,8 @@ impl Render for SqlConsolePanel {
                             .border_color(brutal_ink(is_dark))
                             .shadow(brutal_shadow(is_dark, 2.0))
                             .icon(Icon::empty().path("icons/play.svg"))
-                            .label(if self.running { "Running…" } else { "Run" })
-                            .tooltip(tooltip_with_shortcut(
-                                "Execute statement or selection",
-                                SHORTCUT_EXECUTE,
-                            ))
+                            .label(run_label)
+                            .tooltip(run_tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.trigger_run(false, window, cx);
                             })),
@@ -797,8 +1055,8 @@ impl Render for SqlConsolePanel {
                             .xsmall()
                             .border_1()
                             .border_color(brutal_ink(is_dark))
-                            .label("Script")
-                            .tooltip("Execute entire SQL script (⌘⇧↩)")
+                            .label(script_label)
+                            .tooltip("Execute entire SQL script sequentially (⌘⇧↩)")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.trigger_run(true, window, cx);
                             })),

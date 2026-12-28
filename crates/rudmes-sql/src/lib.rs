@@ -33,7 +33,10 @@ pub use scope::{
     OutlineItem, SqlScope, TableBinding, extract_outline, find_usages, goto_definition,
     rename_symbol, resolve_scope,
 };
-pub use splitter::{StatementSpan, split_statements, statement_at_offset};
+pub use splitter::{
+    ExecutionCandidate, StatementSpan, execution_candidates_at_offset, split_statements,
+    statement_at_offset,
+};
 pub use syntax::{FoldRange, SyntaxSummary, analyze_sql};
 pub use templates::{LiveTemplate, builtin_templates, expand_template};
 pub use translate::translate_sql_dialect;
