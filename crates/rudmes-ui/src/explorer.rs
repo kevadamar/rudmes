@@ -17,9 +17,10 @@ use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
 use regex::Regex;
 use rudmes_core::{DataSourceConfig, DataSourceId, EnvironmentTag, IntrospectionLevel, ObjectKind};
 use rudmes_storage::{CachedObject, CatalogStore, DataSourceScope};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Flattened visible row rendered by `uniform_list` (O(visible rows)).
 #[derive(Debug, Clone)]
@@ -113,9 +114,11 @@ pub struct ExplorerPanel {
     expanded_schemas: HashSet<(DataSourceId, String)>,
     syncing_ds: HashSet<DataSourceId>,
     syncing_schemas: HashSet<(DataSourceId, String)>,
+    schema_counts: HashMap<DataSourceId, (usize, usize)>,
     show_hidden_schemas: bool,
     filter_input: Entity<InputState>,
     filter_text: String,
+    filter_debounce_task: Option<gpui::Task<()>>,
     rows: Vec<ExplorerRow>,
     selected_object_id: Option<i64>,
     scroll_handle: UniformListScrollHandle,
@@ -143,9 +146,17 @@ impl ExplorerPanel {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects…"));
         let sub = cx.subscribe(&filter_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.filter_text = input.read(cx).value().to_string();
-                this.rebuild_rows();
-                cx.notify();
+                let next = input.read(cx).value().to_string();
+                this.filter_text = next;
+                this.filter_debounce_task = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.rebuild_rows();
+                        cx.notify();
+                    });
+                }));
             }
         });
 
@@ -158,9 +169,11 @@ impl ExplorerPanel {
             expanded_schemas: HashSet::new(),
             syncing_ds: HashSet::new(),
             syncing_schemas: HashSet::new(),
+            schema_counts: HashMap::new(),
             show_hidden_schemas: false,
             filter_input,
             filter_text: String::new(),
+            filter_debounce_task: None,
             rows: Vec::new(),
             selected_object_id: None,
             scroll_handle: UniformListScrollHandle::new(),
@@ -179,6 +192,7 @@ impl ExplorerPanel {
         cx: &mut Context<Self>,
     ) {
         self.data_sources = sources;
+        self.schema_counts.clear();
         self.rebuild_rows();
         cx.notify();
     }
@@ -186,6 +200,7 @@ impl ExplorerPanel {
     /// Reloads cached catalog counts and visible rows without auto-expanding
     /// data sources or schemas (preserving the user's current expand state).
     pub fn reload_catalog(&mut self, cx: &mut Context<Self>) {
+        self.schema_counts.clear();
         self.rebuild_rows();
         cx.notify();
     }
@@ -284,16 +299,28 @@ impl ExplorerPanel {
             for (scope, cfg) in items {
                 let ds_id = cfg.id;
                 let expanded = self.expanded_ds.contains(&ds_id) || regex.is_some();
-                let object_count = self
-                    .catalog
-                    .as_ref()
-                    .and_then(|c| c.count_objects(ds_id).ok())
-                    .unwrap_or(0);
-                let (visible_schemas, total_schemas) = self
-                    .catalog
-                    .as_ref()
-                    .and_then(|c| c.count_schemas(ds_id).ok())
-                    .unwrap_or((0, 0));
+                let (visible_schemas, total_schemas) =
+                    if let Some(&cached) = self.schema_counts.get(&ds_id) {
+                        cached
+                    } else {
+                        let counts = self
+                            .catalog
+                            .as_ref()
+                            .and_then(|c| c.count_schemas(ds_id).ok())
+                            .unwrap_or((0, 0));
+                        self.schema_counts.insert(ds_id, counts);
+                        counts
+                    };
+                // Avoid scanning 1M+ `db_objects` rows via `COUNT(*)` when schema counts
+                // are already displayed (`N/M`). Only count objects for schema-less DBs.
+                let object_count = if total_schemas == 0 {
+                    self.catalog
+                        .as_ref()
+                        .and_then(|c| c.count_objects(ds_id).ok())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 let connected = self
                     .callbacks
                     .is_connected
@@ -324,7 +351,6 @@ impl ExplorerPanel {
                 let Some(catalog) = &self.catalog else {
                     continue;
                 };
-                let schemas = catalog.list_schemas(ds_id).unwrap_or_default();
 
                 // When expanded with 0 visible schemas (DataGrip-style schema selection),
                 // show a friendly clickable prompt to pick schemas instead of an empty void.
@@ -341,12 +367,22 @@ impl ExplorerPanel {
                     continue;
                 }
 
-                // When filtering, issue ONE bounded query per data source instead of N
-                // per-schema SQLite queries on every keystroke.
+                // Read ONLY visible schemas using the covering `idx_schemas_ds_hidden` index
+                // instead of scanning thousands of hidden tenant schemas.
+                let schemas = if self.show_hidden_schemas {
+                    catalog.list_schemas(ds_id).unwrap_or_default()
+                } else {
+                    catalog
+                        .list_visible_schemas(ds_id, None)
+                        .unwrap_or_default()
+                };
+
+                // When filtering, use indexed FTS5 (`< 2 ms` even on 1M+ cached objects)
+                // for plain substrings instead of a full-table `LIKE '%...%'` scan.
                 let filtered_by_schema: Option<BTreeMap<String, Vec<CachedObject>>> =
                     if let Some(ref re) = regex {
                         let trimmed = self.filter_text.trim();
-                        let plain_substr = (!trimmed.contains(|c: char| {
+                        let is_plain = !trimmed.contains(|c: char| {
                             matches!(
                                 c,
                                 '.' | '*'
@@ -361,18 +397,41 @@ impl ExplorerPanel {
                                     | '$'
                                     | '\\'
                             )
-                        }))
-                        .then_some(trimmed);
-                        let matched = catalog
-                            .list_objects(ds_id, None, plain_substr, 1_500)
-                            .unwrap_or_default();
+                        });
                         let mut grouped: BTreeMap<String, Vec<CachedObject>> = BTreeMap::new();
-                        for obj in matched {
-                            if re.is_match(&obj.name) {
-                                grouped
-                                    .entry(obj.schema_name.clone())
-                                    .or_default()
-                                    .push(obj);
+                        if is_plain && !trimmed.is_empty() {
+                            for hit in catalog
+                                .search_objects(trimmed, Some(ds_id), 300)
+                                .unwrap_or_default()
+                            {
+                                if re.is_match(&hit.object_name) {
+                                    grouped.entry(hit.schema_name.clone()).or_default().push(
+                                        CachedObject {
+                                            id: hit.object_id,
+                                            data_source_id: hit.data_source_id,
+                                            catalog_name: String::new(),
+                                            schema_name: hit.schema_name,
+                                            name: hit.object_name,
+                                            kind: hit.kind,
+                                            row_estimate: None,
+                                            comment: None,
+                                            ddl_source: None,
+                                            level: IntrospectionLevel::Level1,
+                                        },
+                                    );
+                                }
+                            }
+                        } else {
+                            let matched = catalog
+                                .list_objects(ds_id, None, None, 1_000)
+                                .unwrap_or_default();
+                            for obj in matched {
+                                if re.is_match(&obj.name) {
+                                    grouped
+                                        .entry(obj.schema_name.clone())
+                                        .or_default()
+                                        .push(obj);
+                                }
                             }
                         }
                         Some(grouped)

@@ -264,12 +264,21 @@ impl CatalogStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
              PRAGMA busy_timeout = 5000;",
         )
         .map_err(|e| {
             AppError::storage(format!("Failed to configure catalog pragmas: {e}")).with_source(e)
         })?;
         run_migrations(&mut conn, Some(path), CATALOG_MIGRATIONS)?;
+        // Covering index for fast DataGrip-style schema visibility filtering & counting
+        // without copying large catalog files into pre-migration backups.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_schemas_ds_hidden
+                 ON schemas (data_source_id, hidden, schema_name);",
+        )
+        .map_err(|e| AppError::storage(format!("Failed to create schema index: {e}")))?;
         ensure_secure_file(path)?;
 
         // Dedicated read-only WAL connection so UI reads never stall behind heavy
@@ -283,7 +292,13 @@ impl CatalogStore {
                 .with_source(e)
         })?;
         read_conn
-            .execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
+            .execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -16000;
+                 PRAGMA mmap_size = 67108864;
+                 PRAGMA busy_timeout = 5000;",
+            )
             .map_err(|e| {
                 AppError::storage(format!("Failed to configure catalog read pragmas: {e}"))
                     .with_source(e)
@@ -304,6 +319,11 @@ impl CatalogStore {
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(|e| AppError::storage(format!("PRAGMA failed: {e}")).with_source(e))?;
         run_migrations(&mut conn, None, CATALOG_MIGRATIONS)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_schemas_ds_hidden
+                 ON schemas (data_source_id, hidden, schema_name);",
+        )
+        .map_err(|e| AppError::storage(format!("Failed to create schema index: {e}")))?;
         let shared = Arc::new(Mutex::new(conn));
         Ok(Self {
             conn: shared.clone(),
@@ -445,12 +465,158 @@ impl CatalogStore {
         Ok(())
     }
 
-    /// Returns `(visible_count, total_count)` of known schemas for `ds_id`.
+    /// Lists only visible (`hidden = 0`) schemas using the covering `idx_schemas_ds_hidden`
+    /// index — O(visible schemas) instead of scanning thousands of hidden tenant schemas.
+    pub fn list_visible_schemas(
+        &self,
+        ds_id: DataSourceId,
+        limit: Option<usize>,
+    ) -> Result<Vec<CachedSchema>> {
+        let ds = ds_id.to_string();
+        let conn = self.read_conn.lock();
+        let lim = limit.map_or(-1i64, |n| n as i64);
+        let mut stmt = conn
+            .prepare(
+                "SELECT catalog_name, schema_name, hidden, level
+                 FROM schemas
+                 WHERE data_source_id = ?1 AND hidden = 0
+                 ORDER BY catalog_name, schema_name
+                 LIMIT ?2",
+            )
+            .map_err(storage_err("prepare list_visible_schemas"))?;
+        let rows = stmt
+            .query_map(params![ds, lim], |row| {
+                Ok(CachedSchema {
+                    catalog_name: row.get(0)?,
+                    schema_name: row.get(1)?,
+                    hidden: row.get::<_, i64>(2)? != 0,
+                    level: parse_level(&row.get::<_, String>(3)?),
+                })
+            })
+            .map_err(storage_err("query list_visible_schemas"))?;
+        let visible = rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage_err("read visible schema row"))?;
+        if !visible.is_empty() {
+            return Ok(visible);
+        }
+
+        // Only fall back to `db_objects` if `schemas` has zero rows at all for `ds_id`.
+        let has_any_schema: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schemas WHERE data_source_id = ?1)",
+                params![ds],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(storage_err("check any schema"))?
+            != 0;
+        if has_any_schema {
+            return Ok(Vec::new());
+        }
+
+        let mut fallback = conn
+            .prepare(
+                "SELECT DISTINCT catalog_name, schema_name
+                 FROM db_objects
+                 WHERE data_source_id = ?1 AND schema_name <> ''
+                 ORDER BY catalog_name, schema_name
+                 LIMIT ?2",
+            )
+            .map_err(storage_err("prepare fallback visible schemas"))?;
+        let fb_rows = fallback
+            .query_map(params![ds, lim], |row| {
+                Ok(CachedSchema {
+                    catalog_name: row.get(0)?,
+                    schema_name: row.get(1)?,
+                    hidden: false,
+                    level: IntrospectionLevel::Level1,
+                })
+            })
+            .map_err(storage_err("query fallback visible schemas"))?;
+        fb_rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage_err("read fallback visible schema row"))
+    }
+
+    /// Returns `(visible_count, total_count)` of known schemas for `ds_id` via an
+    /// indexed SQL aggregate without allocating `CachedSchema` rows in RAM.
     pub fn count_schemas(&self, ds_id: DataSourceId) -> Result<(usize, usize)> {
-        let schemas = self.list_schemas(ds_id)?;
-        let total = schemas.len();
-        let visible = schemas.iter().filter(|s| !s.hidden).count();
-        Ok((visible, total))
+        let ds = ds_id.to_string();
+        let conn = self.read_conn.lock();
+        let (vis, total): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN hidden = 0 THEN 1 ELSE 0 END), 0), COUNT(*)
+                 FROM schemas
+                 WHERE data_source_id = ?1",
+                params![ds],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(storage_err("count_schemas"))?;
+        if total > 0 {
+            return Ok((vis.max(0) as usize, total.max(0) as usize));
+        }
+
+        let fb_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT schema_name)
+                 FROM db_objects
+                 WHERE data_source_id = ?1 AND schema_name <> ''",
+                params![ds],
+                |row| row.get(0),
+            )
+            .map_err(storage_err("fallback count_schemas"))?;
+        let n = fb_count.max(0) as usize;
+        Ok((n, n))
+    }
+
+    /// Deletes cached `db_objects` and `catalog_fts` rows belonging to hidden/unselected
+    /// schemas for `ds_id`, keeping `catalog.db` lean and FTS5 searches fast when users
+    /// deselect thousands of tenant schemas.
+    pub fn prune_hidden_objects(&self, ds_id: DataSourceId) -> Result<usize> {
+        let ds = ds_id.to_string();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(storage_err("begin prune_hidden_objects"))?;
+        tx.execute(
+            "DELETE FROM catalog_fts
+             WHERE rowid IN (
+                 SELECT o.id FROM db_objects o
+                 JOIN schemas s
+                   ON s.data_source_id = o.data_source_id
+                  AND s.schema_name = o.schema_name
+                 WHERE o.data_source_id = ?1 AND s.hidden = 1
+             )",
+            params![ds],
+        )
+        .map_err(storage_err("prune hidden fts"))?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM db_objects
+                 WHERE data_source_id = ?1
+                   AND schema_name IN (
+                       SELECT schema_name FROM schemas
+                       WHERE data_source_id = ?1 AND hidden = 1
+                   )",
+                params![ds],
+            )
+            .map_err(storage_err("prune hidden objects"))?;
+        tx.execute(
+            "DELETE FROM virtual_relations
+             WHERE data_source_id = ?1
+               AND from_schema IN (
+                   SELECT schema_name FROM schemas
+                   WHERE data_source_id = ?1 AND hidden = 1
+               )",
+            params![ds],
+        )
+        .map_err(storage_err("prune hidden vrels"))?;
+        tx.commit()
+            .map_err(storage_err("commit prune_hidden_objects"))?;
+        if deleted > 0 {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
+        }
+        Ok(deleted)
     }
 
     /// Replaces one object's detail (columns, indexes, FKs, DDL) — fragment refresh.
@@ -1326,5 +1492,57 @@ mod tests {
                 .len(),
             1
         );
+
+        // Verify indexed `count_schemas`, `list_visible_schemas`, and `prune_hidden_objects`.
+        store
+            .upsert_schemas(
+                ds_id,
+                &[
+                    CachedSchema {
+                        catalog_name: String::new(),
+                        schema_name: "esb_main".into(),
+                        hidden: false,
+                        level: IntrospectionLevel::Level2,
+                    },
+                    CachedSchema {
+                        catalog_name: String::new(),
+                        schema_name: "hidden_tenant".into(),
+                        hidden: true,
+                        level: IntrospectionLevel::Level1,
+                    },
+                ],
+            )
+            .unwrap();
+        store
+            .upsert_table_detail(&ObjectDetailRecord {
+                ds_id,
+                catalog_name: "",
+                schema_name: "hidden_tenant",
+                name: "old_temp",
+                kind: ObjectKind::Table,
+                row_estimate: None,
+                comment: None,
+                ddl_source: None,
+                level: IntrospectionLevel::Level1,
+                columns: &[],
+                indexes: &[],
+                foreign_keys: &[],
+            })
+            .unwrap();
+
+        assert_eq!(store.count_schemas(ds_id).unwrap(), (1, 2));
+        let vis = store.list_visible_schemas(ds_id, None).unwrap();
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].schema_name, "esb_main");
+
+        let pruned = store.prune_hidden_objects(ds_id).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(
+            store
+                .search_objects("old_temp", Some(ds_id), 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.count_objects(ds_id).unwrap(), 1);
     }
 }

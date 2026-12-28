@@ -411,7 +411,7 @@ impl WorkspaceShell {
                     let weak = weak.clone();
                     cx.defer(move |cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            if let Some(cat) = &this.hooks.catalog_store {
+                            if let Some(cat) = this.hooks.catalog_store.clone() {
                                 let _ = cat.forget_schema(ds_id, &schema);
                             }
                             this.explorer.update(cx, |e, cx| {
@@ -1471,7 +1471,7 @@ impl WorkspaceShell {
                 let cfg_done = cfg_apply.clone();
                 cx.defer(move |cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        if let Some(cat) = &this.hooks.catalog_store {
+                        if let Some(cat) = this.hooks.catalog_store.clone() {
                             match cat.set_schemas_visibility(cfg_done.id, &selected) {
                                 Ok(()) => {
                                     this.explorer.update(cx, |e, cx| e.reload_catalog(cx));
@@ -1483,6 +1483,25 @@ impl WorkspaceShell {
                                         ),
                                         cx,
                                     );
+                                    // Prune cached objects & FTS entries of deselected/hidden schemas
+                                    // asynchronously off the UI thread so `catalog.db` stays small and fast.
+                                    let cat_prune = cat.clone();
+                                    let prune_ds = cfg_done.id;
+                                    let ds_name_prune = cfg_done.name.clone();
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            if let Ok(pruned) =
+                                                cat_prune.prune_hidden_objects(prune_ds)
+                                                && pruned > 0
+                                            {
+                                                tracing::info!(
+                                                    ds = %ds_name_prune,
+                                                    pruned_objects = pruned,
+                                                    "pruned cached objects from deselected schemas"
+                                                );
+                                            }
+                                        })
+                                        .detach();
                                     if and_refresh {
                                         this.trigger_refresh(cfg_done, cx);
                                     }

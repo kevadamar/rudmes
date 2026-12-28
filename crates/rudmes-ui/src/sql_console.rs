@@ -1230,31 +1230,28 @@ impl Render for SqlConsolePanel {
                                 }
 
                                 if let (Some(ds_id), Some(cat)) = (cur_ds_id, &cat_for_menu)
-                                    && let Ok(schemas) = cat.list_schemas(ds_id)
+                                    && let Ok(visible) = cat.list_visible_schemas(ds_id, Some(60))
+                                    && !visible.is_empty()
                                 {
-                                    let visible: Vec<_> =
-                                        schemas.into_iter().filter(|s| !s.hidden).collect();
-                                    if !visible.is_empty() {
-                                        menu = menu.separator().label("Schema / Database");
-                                        for s in visible {
-                                            let is_cur = cur_schema
-                                                .as_deref()
-                                                .is_some_and(|cur| cur == s.schema_name);
-                                            let schema_name = s.schema_name.clone();
-                                            let w = weak_console.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(schema_name.clone())
-                                                    .checked(is_cur)
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = w.update(cx, |this, cx| {
-                                                            this.set_active_schema(
-                                                                schema_name.clone(),
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            );
-                                        }
+                                    menu = menu.separator().label("Schema / Database");
+                                    for s in visible {
+                                        let is_cur = cur_schema
+                                            .as_deref()
+                                            .is_some_and(|cur| cur == s.schema_name);
+                                        let schema_name = s.schema_name.clone();
+                                        let w = weak_console.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(schema_name.clone())
+                                                .checked(is_cur)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = w.update(cx, |this, cx| {
+                                                        this.set_active_schema(
+                                                            schema_name.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
                                     }
                                 }
 
