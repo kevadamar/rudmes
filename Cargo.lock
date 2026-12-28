@@ -7559,7 +7559,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
  "lsp-types",
@@ -7577,7 +7577,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -7615,7 +7615,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "regex",
  "serde",
@@ -7626,7 +7626,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -7645,7 +7645,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-diagram"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "geo",
  "rudmes-core",
@@ -7657,7 +7657,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-driver"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parking_lot 0.13.0",
@@ -7675,7 +7675,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-driver-clickhouse"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "reqwest 0.13.5",
@@ -7689,7 +7689,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-driver-duckdb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "duckdb",
@@ -7701,7 +7701,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-driver-mongo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -7715,7 +7715,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-driver-mssql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -7729,7 +7729,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-driver-mysql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -7745,7 +7745,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-driver-postgres"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7766,7 +7766,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-driver-redis"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "redis",
@@ -7780,7 +7780,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-driver-sqlite"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "rudmes-core",
@@ -7795,7 +7795,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-driver-tier3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "rudmes-core",
@@ -7804,7 +7804,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-grid"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "criterion",
@@ -7820,7 +7820,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-introspect"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parking_lot 0.13.0",
@@ -7835,7 +7835,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-io"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "calamine",
  "csv",
@@ -7853,7 +7853,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rudmes-core",
  "rudmes-driver",
@@ -7864,7 +7864,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-sql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rudmes-core",
  "rudmes-storage",
@@ -7876,7 +7876,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-ssh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
  "futures-util",
@@ -7892,7 +7892,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "dirs",
@@ -7908,7 +7908,7 @@ dependencies = [
 
 [[package]]
 name = "rudmes-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "gpui",
