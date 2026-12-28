@@ -3,7 +3,7 @@
 set -euo pipefail
 
 APP_NAME="Rudmes"
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.1.1}"
 VERSION="${VERSION#v}"
 BUNDLE_DIR="dist/${APP_NAME}.app"
 CONTENTS="${BUNDLE_DIR}/Contents"

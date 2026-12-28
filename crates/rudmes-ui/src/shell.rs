@@ -332,7 +332,8 @@ impl WorkspaceShell {
             level: OutputLevel::Info,
             timestamp: current_hms(),
             message: format!(
-                "rudmes v0.1.0 ready{}",
+                "rudmes v{} ready{}",
+                env!("CARGO_PKG_VERSION"),
                 startup_ms
                     .map(|ms| format!(" ({ms:.1} ms)"))
                     .unwrap_or_default()
@@ -2826,7 +2827,7 @@ impl WorkspaceShell {
                                 .text_size(px(10.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(fg)
-                                .child("v0.1"),
+                                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                         ),
                 )
                 .child(
