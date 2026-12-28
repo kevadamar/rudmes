@@ -107,7 +107,7 @@ impl CompletionProvider for SqlCompletionProvider {
         offset: usize,
         _trigger: CompletionContext,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Task<anyhow::Result<CompletionResponse>> {
         let sql = text.to_string();
         let ds_guard = self.data_source.read().clone();
@@ -115,38 +115,42 @@ impl CompletionProvider for SqlCompletionProvider {
             .as_ref()
             .map_or(DialectId::GenericSql, |d| d.dialect);
         let ds_id = ds_guard.as_ref().map(|d| d.id);
-        let items = rudmes_sql::complete_sql(&sql, offset, dialect, self.catalog.as_ref(), ds_id);
-        let replace_range = word_replace_range(&sql, offset);
-        let lsp_items: Vec<LspCompletionItem> = items
-            .into_iter()
-            .take(40)
-            .map(|item| {
-                let kind = match item.kind {
-                    CompletionKind::Column => CompletionItemKind::FIELD,
-                    CompletionKind::Table => CompletionItemKind::CLASS,
-                    CompletionKind::View => CompletionItemKind::INTERFACE,
-                    CompletionKind::Schema => CompletionItemKind::MODULE,
-                    CompletionKind::Function => CompletionItemKind::FUNCTION,
-                    CompletionKind::JoinCondition | CompletionKind::Template => {
-                        CompletionItemKind::SNIPPET
+        let catalog = self.catalog.clone();
+        // Run SQLite catalog lookup & ranking off the UI main thread so typing stays 120 FPS.
+        cx.background_executor().spawn(async move {
+            let items = rudmes_sql::complete_sql(&sql, offset, dialect, catalog.as_ref(), ds_id);
+            let replace_range = word_replace_range(&sql, offset);
+            let lsp_items: Vec<LspCompletionItem> = items
+                .into_iter()
+                .take(40)
+                .map(|item| {
+                    let kind = match item.kind {
+                        CompletionKind::Column => CompletionItemKind::FIELD,
+                        CompletionKind::Table => CompletionItemKind::CLASS,
+                        CompletionKind::View => CompletionItemKind::INTERFACE,
+                        CompletionKind::Schema => CompletionItemKind::MODULE,
+                        CompletionKind::Function => CompletionItemKind::FUNCTION,
+                        CompletionKind::JoinCondition | CompletionKind::Template => {
+                            CompletionItemKind::SNIPPET
+                        }
+                        CompletionKind::Keyword => CompletionItemKind::KEYWORD,
+                    };
+                    let sort_rank = 1000u32.saturating_sub(item.score);
+                    LspCompletionItem {
+                        label: item.label.clone(),
+                        kind: Some(kind),
+                        detail: Some(item.detail),
+                        text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+                            replace_range,
+                            item.insert_text,
+                        ))),
+                        sort_text: Some(format!("{sort_rank:04}_{}", item.label)),
+                        ..Default::default()
                     }
-                    CompletionKind::Keyword => CompletionItemKind::KEYWORD,
-                };
-                let sort_rank = 1000u32.saturating_sub(item.score);
-                LspCompletionItem {
-                    label: item.label.clone(),
-                    kind: Some(kind),
-                    detail: Some(item.detail),
-                    text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
-                        replace_range,
-                        item.insert_text,
-                    ))),
-                    sort_text: Some(format!("{sort_rank:04}_{}", item.label)),
-                    ..Default::default()
-                }
-            })
-            .collect();
-        Task::ready(Ok(CompletionResponse::Array(lsp_items)))
+                })
+                .collect();
+            Ok(CompletionResponse::Array(lsp_items))
+        })
     }
 
     fn inline_completion(
@@ -268,6 +272,11 @@ pub struct SqlConsolePanel {
     state_store: Option<StateStore>,
     catalog_store: Option<CatalogStore>,
     save_gen: Arc<AtomicU64>,
+    analyze_gen: Arc<AtomicU64>,
+    toolbar_gen: Arc<AtomicU64>,
+    cached_run_label: SharedString,
+    cached_run_tooltip: SharedString,
+    cached_script_label: SharedString,
     callbacks: ConsoleCallbacks,
     last_editor_sig: (std::ops::Range<usize>, usize, usize),
     _sub: Subscription,
@@ -322,17 +331,18 @@ impl SqlConsolePanel {
         });
 
         let save_gen = Arc::new(AtomicU64::new(0));
+        let analyze_gen = Arc::new(AtomicU64::new(0));
+        let toolbar_gen = Arc::new(AtomicU64::new(0));
         let sub = cx.subscribe_in(
             &editor,
             window,
-            |this, ed, event: &InputEvent, window, cx| {
+            |this, _ed, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => {
-                        let text = ed.read(cx).value().to_string();
-                        this.schedule_draft_save(text.clone(), cx);
-                        if let Some(cb) = &this.callbacks.on_analyze {
-                            cb(this.tab_id.clone(), text, this.data_source.clone(), cx);
-                        }
+                        // Zero synchronous full-buffer clones, SQL parsing, or SQLite calls on
+                        // keystroke: both draft save (2s) and AST analysis (350ms) are debounced.
+                        this.schedule_draft_save_debounced(cx);
+                        this.schedule_analyze_debounced(cx);
                     }
                     InputEvent::PressEnter {
                         secondary: true,
@@ -356,14 +366,23 @@ impl SqlConsolePanel {
 
         let init_sig = {
             let ed_r = editor.read(cx);
-            (ed_r.selected_range(), ed_r.cursor(), ed_r.value().len())
+            (ed_r.selected_range(), ed_r.cursor(), ed_r.text().len())
         };
         let obs = cx.observe(&editor, |this, ed, cx| {
             let ed_r = ed.read(cx);
-            let sig = (ed_r.selected_range(), ed_r.cursor(), ed_r.value().len());
-            if sig != this.last_editor_sig {
-                this.last_editor_sig = sig;
-                cx.notify();
+            let sel = ed_r.selected_range();
+            let sig = (sel.clone(), ed_r.cursor(), ed_r.text().len());
+            if sig == this.last_editor_sig {
+                return;
+            }
+            let selection_toggled = sel.is_empty() != this.last_editor_sig.0.is_empty();
+            this.last_editor_sig = sig;
+            if selection_toggled {
+                // Instant feedback when highlighting or clearing a SQL selection.
+                this.recompute_toolbar_labels(cx);
+            } else {
+                // Debounced update during typing/cursor navigation so `render` stays idle.
+                this.schedule_toolbar_labels_debounced(cx);
             }
         });
 
@@ -375,6 +394,11 @@ impl SqlConsolePanel {
             }
             _ => "public".to_string(),
         });
+        let init_dialect = data_source
+            .as_ref()
+            .map_or(DialectId::GenericSql, |d| d.dialect);
+        let (init_run_lbl, init_run_tip, init_script_lbl) =
+            compute_toolbar_labels(editor.read(cx), init_dialect);
 
         Self {
             tab_id,
@@ -393,6 +417,11 @@ impl SqlConsolePanel {
             state_store,
             catalog_store,
             save_gen,
+            analyze_gen,
+            toolbar_gen,
+            cached_run_label: SharedString::from(init_run_lbl),
+            cached_run_tooltip: SharedString::from(init_run_tip),
+            cached_script_label: SharedString::from(init_script_lbl),
             callbacks,
             last_editor_sig: init_sig,
             _sub: sub,
@@ -460,6 +489,7 @@ impl SqlConsolePanel {
         });
         *self.ds_shared.write() = ds.clone();
         self.data_source = ds;
+        self.recompute_toolbar_labels(cx);
         cx.notify();
     }
 
@@ -593,6 +623,102 @@ impl SqlConsolePanel {
             + 1
     }
 
+    fn schedule_draft_save_debounced(&self, cx: &mut Context<Self>) {
+        let Some(store) = self.state_store.clone() else {
+            return;
+        };
+        let generation = self.save_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_check = self.save_gen.clone();
+        let tab_id = self.tab_id.clone();
+        let title = self.title.to_string();
+        let ds_id = self.data_source.as_ref().map(|d| d.id.to_string());
+
+        cx.spawn(async move |weak, cx| {
+            // 2-second debounce for crash-safe continuous draft persistence (P2-16).
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            if gen_check.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            let content = weak
+                .read_with(cx, |this, cx| this.editor.read(cx).value().to_string())
+                .ok();
+            let Some(content) = content else {
+                return;
+            };
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = store.save_draft(&tab_id, &title, &content, ds_id.as_deref())
+                    {
+                        tracing::warn!(error = %err, "draft auto-save failed");
+                    }
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    fn schedule_analyze_debounced(&self, cx: &mut Context<Self>) {
+        if self.callbacks.on_analyze.is_none() {
+            return;
+        }
+        let generation = self.analyze_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_check = self.analyze_gen.clone();
+
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            if gen_check.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(cb) = &this.callbacks.on_analyze {
+                    let text = this.editor.read(cx).value().to_string();
+                    cb(this.tab_id.clone(), text, this.data_source.clone(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_toolbar_labels_debounced(&self, cx: &mut Context<Self>) {
+        let generation = self.toolbar_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_check = self.toolbar_gen.clone();
+
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            if gen_check.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                this.recompute_toolbar_labels(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn recompute_toolbar_labels(&mut self, cx: &mut Context<Self>) {
+        let dialect = self
+            .data_source
+            .as_ref()
+            .map_or(DialectId::GenericSql, |d| d.dialect);
+        let (run_lbl, run_tip, script_lbl) = compute_toolbar_labels(self.editor.read(cx), dialect);
+        let next_run = SharedString::from(run_lbl);
+        let next_tip = SharedString::from(run_tip);
+        let next_script = SharedString::from(script_lbl);
+        if next_run != self.cached_run_label
+            || next_tip != self.cached_run_tooltip
+            || next_script != self.cached_script_label
+        {
+            self.cached_run_label = next_run;
+            self.cached_run_tooltip = next_tip;
+            self.cached_script_label = next_script;
+            cx.notify();
+        }
+    }
+
     fn schedule_draft_save(&self, content: String, cx: &mut Context<Self>) {
         let Some(store) = self.state_store.clone() else {
             return;
@@ -609,9 +735,14 @@ impl SqlConsolePanel {
             if gen_check.load(Ordering::Relaxed) != generation {
                 return;
             }
-            if let Err(err) = store.save_draft(&tab_id, &title, &content, ds_id.as_deref()) {
-                tracing::warn!(error = %err, "draft auto-save failed");
-            }
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = store.save_draft(&tab_id, &title, &content, ds_id.as_deref())
+                    {
+                        tracing::warn!(error = %err, "draft auto-save failed");
+                    }
+                })
+                .await;
         })
         .detach();
     }
@@ -885,66 +1016,18 @@ impl Render for SqlConsolePanel {
         let ds_for_tx = self.data_source.clone();
         let on_bm = self.callbacks.on_bookmark.clone();
 
-        // DataGrip-style live Run scope label: shows whether `⌘↩` / Run will execute
-        // the active Selection (incl. statement count), the Caret Statement line range,
-        // and how many statements the full Script holds.
-        let dialect = self
-            .data_source
-            .as_ref()
-            .map_or(DialectId::GenericSql, |d| d.dialect);
-        let (run_label, run_tooltip, script_label) = {
-            let ed = self.editor.read(cx);
-            let selected = ed.selected_text().to_string();
-            let full = ed.value().to_string();
-            let all_stmts = rudmes_sql::split_statements(&full, dialect);
-            let script_lbl = if all_stmts.len() > 1 {
-                format!("Script ({})", all_stmts.len())
-            } else {
-                "Script".to_string()
-            };
-            if self.running {
-                (
-                    "Running…".to_string(),
-                    "Query execution in progress".to_string(),
-                    script_lbl,
-                )
-            } else if !selected.trim().is_empty() {
-                let sel_count = rudmes_sql::split_statements(&selected, dialect)
-                    .len()
-                    .max(1);
-                let lbl = if sel_count > 1 {
-                    format!("Run Selection ({sel_count})")
-                } else {
-                    "Run Selection".to_string()
-                };
-                (
-                    lbl,
-                    tooltip_with_shortcut("Execute selected SQL sequentially", SHORTCUT_EXECUTE),
-                    script_lbl,
-                )
-            } else if let Some(stmt) = rudmes_sql::statement_at_offset(&full, ed.cursor(), dialect)
-            {
-                let lbl = if stmt.start_line == stmt.end_line {
-                    format!("Run (L{})", stmt.start_line)
-                } else {
-                    format!("Run (L{}–L{})", stmt.start_line, stmt.end_line)
-                };
-                (
-                    lbl,
-                    tooltip_with_shortcut(
-                        "Execute statement at caret (or choose subquery)",
-                        SHORTCUT_EXECUTE,
-                    ),
-                    script_lbl,
-                )
-            } else {
-                (
-                    "Run".to_string(),
-                    tooltip_with_shortcut("Execute statement or selection", SHORTCUT_EXECUTE),
-                    script_lbl,
-                )
-            }
+        // Zero-allocation read of debounced Run / Script toolbar labels (never parses SQL in render!).
+        let run_label = if self.running {
+            SharedString::from("Running…")
+        } else {
+            self.cached_run_label.clone()
         };
+        let run_tooltip = if self.running {
+            SharedString::from("Query execution in progress")
+        } else {
+            self.cached_run_tooltip.clone()
+        };
+        let script_label = self.cached_script_label.clone();
 
         v_flex()
             .id(SharedString::from(format!("console-{}", self.tab_id)))
@@ -1448,6 +1531,60 @@ impl Render for SqlConsolePanel {
                         ),
                 )
             })
+    }
+}
+
+fn compute_toolbar_labels(ed: &EditorState, dialect: DialectId) -> (String, String, String) {
+    let selected = ed.selected_text().to_string();
+    let full = ed.value().to_string();
+    let all_stmts = rudmes_sql::split_statements(&full, dialect);
+    let script_lbl = if all_stmts.len() > 1 {
+        format!("Script ({})", all_stmts.len())
+    } else {
+        "Script".to_string()
+    };
+    if !selected.trim().is_empty() {
+        let sel_count = rudmes_sql::split_statements(&selected, dialect)
+            .len()
+            .max(1);
+        let lbl = if sel_count > 1 {
+            format!("Run Selection ({sel_count})")
+        } else {
+            "Run Selection".to_string()
+        };
+        return (
+            lbl,
+            tooltip_with_shortcut("Execute selected SQL sequentially", SHORTCUT_EXECUTE),
+            script_lbl,
+        );
+    }
+
+    let cursor = ed.cursor();
+    let active_stmt = all_stmts
+        .iter()
+        .find(|s| cursor >= s.start_byte && cursor <= s.end_byte)
+        .or_else(|| all_stmts.iter().rev().find(|s| s.start_byte <= cursor))
+        .or_else(|| all_stmts.first());
+    if let Some(stmt) = active_stmt {
+        let lbl = if stmt.start_line == stmt.end_line {
+            format!("Run (L{})", stmt.start_line)
+        } else {
+            format!("Run (L{}–L{})", stmt.start_line, stmt.end_line)
+        };
+        (
+            lbl,
+            tooltip_with_shortcut(
+                "Execute statement at caret (or choose subquery)",
+                SHORTCUT_EXECUTE,
+            ),
+            script_lbl,
+        )
+    } else {
+        (
+            "Run".to_string(),
+            tooltip_with_shortcut("Execute statement or selection", SHORTCUT_EXECUTE),
+            script_lbl,
+        )
     }
 }
 

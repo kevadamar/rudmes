@@ -907,29 +907,35 @@ impl WorkspaceShell {
             })),
             on_analyze: Some(Rc::new({
                 let w = weak.clone();
+                let cat = self.hooks.catalog_store.clone();
                 move |tab_id, sql, ds_opt, cx| {
                     let w = w.clone();
-                    cx.defer(move |cx| {
-                        let _ = w.update(cx, |this, cx| {
-                            this.active_console_id = Some(tab_id);
-                            let dialect =
-                                ds_opt.as_ref().map_or(DialectId::GenericSql, |d| d.dialect);
-                            let ro = ds_opt.as_ref().is_some_and(|d| d.read_only);
-                            let ds_id = ds_opt.as_ref().map(|d| d.id);
-                            let diags = rudmes_sql::inspect_sql(
-                                &sql,
-                                dialect,
-                                this.hooks.catalog_store.as_ref(),
-                                ds_id,
-                                ro,
-                            );
-                            let outline = rudmes_sql::extract_outline(&sql, dialect);
-                            this.problems
-                                .update(cx, |p, cx| p.set_diagnostics(diags, cx));
-                            this.structure
-                                .update(cx, |s, cx| s.set_outline(outline, cx));
+                    let cat = cat.clone();
+                    let dialect = ds_opt.as_ref().map_or(DialectId::GenericSql, |d| d.dialect);
+                    let ro = ds_opt.as_ref().is_some_and(|d| d.read_only);
+                    let ds_id = ds_opt.as_ref().map(|d| d.id);
+                    // Offload SQL AST inspection & SQLite catalog resolution off the UI main thread.
+                    cx.spawn(async move |cx| {
+                        let (diags, outline) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let diags =
+                                    rudmes_sql::inspect_sql(&sql, dialect, cat.as_ref(), ds_id, ro);
+                                let outline = rudmes_sql::extract_outline(&sql, dialect);
+                                (diags, outline)
+                            })
+                            .await;
+                        cx.update(|cx| {
+                            let _ = w.update(cx, |this, cx| {
+                                this.active_console_id = Some(tab_id);
+                                this.problems
+                                    .update(cx, |p, cx| p.set_diagnostics(diags, cx));
+                                this.structure
+                                    .update(cx, |s, cx| s.set_outline(outline, cx));
+                            });
                         });
-                    });
+                    })
+                    .detach();
                 }
             })),
             on_complete: Some(Rc::new({
