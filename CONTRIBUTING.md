@@ -11,9 +11,14 @@ Thank you for contributing to **rudmes**!
 
 ## Development Workflow
 
+Direct pushes to `main` are blocked for everyone (including repository owners) via GitHub Rulesets. Always create a dedicated branch for every feature, fix, performance improvement, or chore, and merge via Pull Request once CI checks pass:
+
 ```bash
 git clone https://github.com/kevadamar/rudmes.git
 cd rudmes
+
+# Create a feature/fix branch (`feat/*`, `fix/*`, `perf/*`, `docs/*`, `chore/*`)
+git checkout -b feat/my-improvement
 
 # Check formatting, lints, and tests
 cargo fmt --all -- --check
