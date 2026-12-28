@@ -172,12 +172,74 @@ impl IntrospectionOrchestrator {
             .await?;
 
         let visible_count = initial_schemas.iter().filter(|s| !s.hidden).count();
+
+        // Production safety guard: on multi-schema Production servers (> 5 schemas) under
+        // `Auto`, NEVER scan `information_schema.TABLES` across the entire server upfront!
+        // Persist all schema names immediately (< 5ms, zero table opens), introspect ONLY
+        // `config.database` if explicitly configured, and load any other schema lazily on expand.
+        if config.env_tag.is_production()
+            && matches!(config.introspection_level, IntrospectionLevel::Auto)
+            && visible_count > 5
+        {
+            let mut total_objects = 0u64;
+            if let Some(default_db) = config
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(matched_schema) = initial_schemas
+                    .iter()
+                    .find(|s| !s.hidden && s.schema_name.eq_ignore_ascii_case(default_db))
+            {
+                let objects = introspector
+                    .list_objects(
+                        session,
+                        &matched_schema.schema_name,
+                        IntrospectionLevel::Level1,
+                    )
+                    .await?;
+                if objects.len() <= AUTO_DOWNGRADE_OBJECT_THRESHOLD {
+                    total_objects = self
+                        .introspect_schema_details_inner(
+                            config,
+                            driver,
+                            session,
+                            &matched_schema.schema_name,
+                            &objects,
+                            IntrospectionLevel::Level2,
+                        )
+                        .await?;
+                    self.upsert_schemas_blocking(
+                        config.id,
+                        vec![CachedSchema {
+                            catalog_name: matched_schema.catalog_name.clone(),
+                            schema_name: matched_schema.schema_name.clone(),
+                            hidden: false,
+                            level: IntrospectionLevel::Level2,
+                        }],
+                    )
+                    .await?;
+                } else {
+                    for chunk in objects.chunks(CATALOG_WRITE_CHUNK_SIZE) {
+                        self.upsert_l1_chunk_blocking(config.id, chunk.to_vec())
+                            .await?;
+                    }
+                    total_objects = objects.len() as u64;
+                }
+                self.refresh_virtual_relations_blocking(config.id).await?;
+            }
+            tracing::info!(
+                ds = %config.name,
+                schemas = schemas.len(),
+                objects = total_objects,
+                "catalog introspection complete (PROD zero-spike lazy-first: schemas only + default db)"
+            );
+            return Ok(total_objects);
+        }
+
         let use_fast_server_l1 = match config.introspection_level {
             IntrospectionLevel::Level1 => true,
-            IntrospectionLevel::Auto => {
-                visible_count > AUTO_MULTI_SCHEMA_THRESHOLD
-                    || (config.env_tag.is_production() && visible_count > 5)
-            }
+            IntrospectionLevel::Auto => visible_count > AUTO_MULTI_SCHEMA_THRESHOLD,
             IntrospectionLevel::Level2 | IntrospectionLevel::Level3 => false,
         };
 
@@ -375,16 +437,29 @@ impl IntrospectionOrchestrator {
             .list_objects(session, schema_name, IntrospectionLevel::Level1)
             .await?;
 
-        let count = self
-            .introspect_schema_details_inner(
-                config,
-                driver,
-                session,
-                schema_name,
-                &objects,
-                IntrospectionLevel::Level2,
-            )
-            .await?;
+        let (count, target_level) = if objects.len() > AUTO_DOWNGRADE_OBJECT_THRESHOLD
+            && matches!(
+                config.introspection_level,
+                IntrospectionLevel::Auto | IntrospectionLevel::Level1
+            ) {
+            for chunk in objects.chunks(CATALOG_WRITE_CHUNK_SIZE) {
+                self.upsert_l1_chunk_blocking(config.id, chunk.to_vec())
+                    .await?;
+            }
+            (objects.len() as u64, IntrospectionLevel::Level1)
+        } else {
+            let n = self
+                .introspect_schema_details_inner(
+                    config,
+                    driver,
+                    session,
+                    schema_name,
+                    &objects,
+                    IntrospectionLevel::Level2,
+                )
+                .await?;
+            (n, IntrospectionLevel::Level2)
+        };
 
         let catalog_name = objects
             .first()
@@ -396,16 +471,19 @@ impl IntrospectionOrchestrator {
                 catalog_name,
                 schema_name: schema_name.to_string(),
                 hidden: false,
-                level: IntrospectionLevel::Level2,
+                level: target_level,
             }],
         )
         .await?;
-        self.refresh_virtual_relations_blocking(config.id).await?;
+        if !matches!(target_level, IntrospectionLevel::Level1) {
+            self.refresh_virtual_relations_blocking(config.id).await?;
+        }
         tracing::info!(
             ds = %config.name,
             schema = %schema_name,
             objects = count,
-            "lazy L2 schema introspection complete"
+            level = ?target_level,
+            "lazy schema introspection complete"
         );
         Ok(count)
     }
@@ -1352,5 +1430,21 @@ mod tests {
                 .level,
             IntrospectionLevel::Level2
         );
+
+        // Production multi-schema server under Auto must NEVER call `list_all_objects_l1`
+        // (zero full-server `information_schema.TABLES` scan on PROD).
+        let mut prod_cfg = DataSourceConfig::new("POSLite PROD", DialectId::MySql);
+        prod_cfg.env_tag = rudmes_core::EnvironmentTag::Production;
+        prod_cfg.database = None;
+        let l1_before = all_l1_calls.load(Ordering::SeqCst);
+        let bulk_before = bulk_calls.load(Ordering::SeqCst);
+        let prod_count = orch
+            .introspect_all(&prod_cfg, &driver, &session)
+            .await
+            .unwrap();
+        assert_eq!(prod_count, 0);
+        assert_eq!(all_l1_calls.load(Ordering::SeqCst), l1_before);
+        assert_eq!(bulk_calls.load(Ordering::SeqCst), bulk_before);
+        assert_eq!(catalog.list_schemas(prod_cfg.id).unwrap().len(), 20);
     }
 }

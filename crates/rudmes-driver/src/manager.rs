@@ -8,7 +8,9 @@ use crate::traits::{
     SessionHandle,
 };
 use parking_lot::Mutex;
-use rudmes_core::{AppError, DataSourceConfig, DataSourceId, ErrorCode, Result, SqlValue};
+use rudmes_core::{
+    AppError, DataSourceConfig, DataSourceId, DialectId, ErrorCode, Result, SqlValue,
+};
 use rudmes_crypto::SecretStore;
 use rudmes_ssh::{HostKeyPromptFn, SshTunnel, SshTunnelParams};
 use std::collections::HashMap;
@@ -71,6 +73,67 @@ impl ManagedSession {
     #[must_use]
     pub fn session_handle(&self) -> Option<Arc<dyn SessionHandle>> {
         self.handle.clone()
+    }
+}
+
+/// Short-lived read-only session dedicated to background catalog introspection so
+/// metadata queries never block or collide with the interactive SQL Console session.
+pub struct EphemeralSession {
+    handle: Arc<dyn SessionHandle>,
+    tunnel: Option<SshTunnel>,
+    owned: bool,
+}
+
+impl std::fmt::Debug for EphemeralSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralSession")
+            .field("owned", &self.owned)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EphemeralSession {
+    #[must_use]
+    pub fn handle(&self) -> &dyn SessionHandle {
+        self.handle.as_ref()
+    }
+
+    /// Cleanly disconnects an owned ephemeral metadata connection (no-op for shared embedded handles).
+    pub async fn close(self) {
+        if self.owned {
+            let _ = self.handle.close().await;
+            if let Some(t) = self.tunnel {
+                t.close().await;
+            }
+        }
+    }
+}
+
+/// RAII guard ensuring `SessionState::Executing` ALWAYS transitions back to `Ready`
+/// or `InTransaction` even if an async query future is dropped/cancelled mid-flight.
+struct ExecuteGuard {
+    sessions: Arc<Mutex<HashMap<DataSourceId, ManagedSession>>>,
+    ds_id: DataSourceId,
+    handle: Arc<dyn SessionHandle>,
+    completed: bool,
+}
+
+impl Drop for ExecuteGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut map = self.sessions.lock();
+        if let Some(s) = map.get_mut(&self.ds_id) {
+            s.last_used = Instant::now();
+            if !self.handle.is_alive() {
+                let _ = s
+                    .state
+                    .on_connection_lost("connection dropped or cancelled during query");
+            } else {
+                s.state.finish_execute();
+            }
+        }
     }
 }
 
@@ -226,6 +289,62 @@ impl ConnectionManager {
         Ok(handle)
     }
 
+    /// Opens an isolated, short-lived, read-only session for background catalog
+    /// introspection so metadata reads never contend with the user's SQL Console
+    /// session (`Session is currently busy`) or manual transactions.
+    ///
+    /// Embedded file databases (`SQLite`, `DuckDB`) share the managed handle to avoid
+    /// file-lock conflicts; network databases reuse any open SSH tunnel's local port
+    /// and disconnect cleanly when [`EphemeralSession::close`] is called.
+    pub async fn open_metadata_session(
+        &self,
+        config: &DataSourceConfig,
+    ) -> Result<EphemeralSession> {
+        if matches!(config.dialect, DialectId::Sqlite | DialectId::DuckDb) {
+            let handle = self.ensure_connected(config, None).await?;
+            return Ok(EphemeralSession {
+                handle,
+                tunnel: None,
+                owned: false,
+            });
+        }
+
+        // Reuse an already-open SSH tunnel for this DS (multiplexed over local TCP port)
+        // to avoid an unnecessary second SSH bastion handshake.
+        let existing_tunnel_addr = self
+            .sessions
+            .lock()
+            .get(&config.id)
+            .and_then(|s| s.tunnel.as_ref().map(SshTunnel::local_addr));
+
+        let (handle, tunnel) = if let Some(addr) = existing_tunnel_addr {
+            let password = match &config.secret_key_id {
+                Some(key_id) => self.secrets.get_secret(key_id)?,
+                None => None,
+            };
+            let driver = self.registry.get(config.dialect)?;
+            let ctx = ConnectContext {
+                config: config.clone(),
+                password,
+                ssh_secret: None,
+                effective_host: addr.ip().to_string(),
+                effective_port: addr.port(),
+                host_key_prompt: None,
+            };
+            let handle = driver.connect(ctx).await?;
+            (handle, None)
+        } else {
+            self.open_raw(config, None).await?
+        };
+
+        let _ = handle.set_read_only(true).await;
+        Ok(EphemeralSession {
+            handle,
+            tunnel,
+            owned: true,
+        })
+    }
+
     /// Tests connectivity on a temporary session and immediately closes it.
     pub async fn test_connection(
         &self,
@@ -286,6 +405,12 @@ impl ConnectionManager {
                 s.last_used = Instant::now();
             }
         }
+        let mut guard = ExecuteGuard {
+            sessions: self.sessions.clone(),
+            ds_id: config.id,
+            handle: handle.clone(),
+            completed: false,
+        };
 
         let result = handle.execute(sql, params).await;
 
@@ -302,6 +427,7 @@ impl ConnectionManager {
                 Err(_) => s.state.finish_execute(),
             }
         }
+        guard.completed = true;
 
         result
     }
@@ -330,6 +456,12 @@ impl ConnectionManager {
                 s.last_used = Instant::now();
             }
         }
+        let mut guard = ExecuteGuard {
+            sessions: self.sessions.clone(),
+            ds_id: config.id,
+            handle: handle.clone(),
+            completed: false,
+        };
 
         let result = handle.execute_stream(sql, params, tx).await;
 
@@ -346,6 +478,7 @@ impl ConnectionManager {
                 Err(_) => s.state.finish_execute(),
             }
         }
+        guard.completed = true;
 
         result
     }
@@ -472,7 +605,7 @@ impl ConnectionManager {
     }
 
     /// Returns the registered driver for `dialect`.
-    pub fn driver(&self, dialect: rudmes_core::DialectId) -> Result<Arc<dyn DatabaseDriver>> {
+    pub fn driver(&self, dialect: DialectId) -> Result<Arc<dyn DatabaseDriver>> {
         self.registry.get(dialect)
     }
 

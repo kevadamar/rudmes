@@ -7,7 +7,9 @@
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, OptsBuilder, Params, Pool, Row, SslOpts, Value as MyVal};
+use mysql_async::{
+    Conn, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value as MyVal,
+};
 use rudmes_core::{
     AppError, ColumnMeta, DialectId, ErrorCode, IntrospectionLevel, ObjectKind, Result, SqlValue,
     TlsMode, quote_ident,
@@ -68,6 +70,9 @@ impl DatabaseDriver for MySqlDriver {
                 })
                 .prefer_socket(false)
                 .tcp_nodelay(true);
+            if let Some(constraints) = PoolConstraints::new(0, 2) {
+                opts = opts.pool_opts(PoolOpts::default().with_constraints(constraints));
+            }
 
             if let Some(user) = &ctx.config.username {
                 opts = opts.user(Some(user.clone()));
@@ -485,9 +490,11 @@ impl CatalogIntrospector for MySqlIntrospector {
         schema: &str,
         _level: IntrospectionLevel,
     ) -> Result<Vec<ObjectSummary>> {
+        // Omit `TABLE_ROWS` and `TABLE_COMMENT` to stay on MySQL's lightweight
+        // metadata path without opening `.ibd` tablespaces or computing live InnoDB stats.
         let res = session
             .execute(
-                "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, TABLE_COMMENT
+                "SELECT TABLE_NAME, TABLE_TYPE
                  FROM information_schema.TABLES
                  WHERE TABLE_SCHEMA = ?
                  ORDER BY TABLE_TYPE, TABLE_NAME",
@@ -502,15 +509,6 @@ impl CatalogIntrospector for MySqlIntrospector {
                     Some("VIEW") => ObjectKind::View,
                     _ => ObjectKind::Table,
                 };
-                let row_estimate = r.get(2).and_then(|v| match v {
-                    SqlValue::I64(n) => Some(*n),
-                    _ => None,
-                });
-                let comment = r
-                    .get(3)
-                    .filter(|v| !v.is_null())
-                    .map(SqlValue::to_display_string)
-                    .filter(|s| !s.is_empty());
                 ObjectSummary {
                     catalog_name: String::new(),
                     schema_name: schema.to_string(),
@@ -519,8 +517,8 @@ impl CatalogIntrospector for MySqlIntrospector {
                         .map(SqlValue::to_display_string)
                         .unwrap_or_default(),
                     kind,
-                    row_estimate,
-                    comment,
+                    row_estimate: None,
+                    comment: None,
                 }
             })
             .collect())
@@ -703,9 +701,11 @@ impl CatalogIntrospector for MySqlIntrospector {
         &self,
         session: &dyn SessionHandle,
     ) -> Result<Option<Vec<ObjectSummary>>> {
+        // Select ONLY `TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE` (no `TABLE_ROWS` / `TABLE_COMMENT`)
+        // so MySQL avoids opening `.ibd` files or performing InnoDB stats page dives on large servers.
         let res = session
             .execute(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS, TABLE_COMMENT
+                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE
                  FROM information_schema.TABLES
                  WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
                  ORDER BY TABLE_SCHEMA, TABLE_TYPE, TABLE_NAME",
@@ -728,22 +728,13 @@ impl CatalogIntrospector for MySqlIntrospector {
                     Some("VIEW") => ObjectKind::View,
                     _ => ObjectKind::Table,
                 };
-                let row_estimate = r.get(3).and_then(|v| match v {
-                    SqlValue::I64(n) => Some(*n),
-                    _ => None,
-                });
-                let comment = r
-                    .get(4)
-                    .filter(|v| !v.is_null())
-                    .map(SqlValue::to_display_string)
-                    .filter(|s| !s.is_empty());
                 ObjectSummary {
                     catalog_name: String::new(),
                     schema_name,
                     name,
                     kind,
-                    row_estimate,
-                    comment,
+                    row_estimate: None,
+                    comment: None,
                 }
             })
             .collect();

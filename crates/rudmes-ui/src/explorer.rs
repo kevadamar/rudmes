@@ -794,6 +794,7 @@ impl ExplorerPanel {
                 let on_forget_m = on_forget.clone();
                 let on_new_con = self.callbacks.on_new_console.clone();
                 let on_refresh = self.callbacks.on_refresh_ds.clone();
+                let on_refresh_schema = self.callbacks.on_expand_schema.clone();
                 let weak_self = cx.weak_entity();
 
                 h_flex()
@@ -812,11 +813,14 @@ impl ExplorerPanel {
                     .context_menu(move |menu, _, _| {
                         let cfg_con = cfg_menu.clone();
                         let cfg_ref = cfg_menu.clone();
+                        let cfg_ref_sc = cfg_menu.clone();
                         let sc_con = sc_menu.clone();
+                        let sc_ref = sc_menu.clone();
                         let sc_copy = sc_menu.clone();
                         let sc_fg = sc_menu.clone();
                         let cb_con = on_new_con.clone();
                         let cb_ref = on_refresh.clone();
+                        let cb_ref_sc = on_refresh_schema.clone();
                         let cb_fg = on_forget_m.clone();
                         let w_collapse = weak_self.clone();
                         menu.label(sc_menu.clone())
@@ -830,7 +834,16 @@ impl ExplorerPanel {
                                     }),
                             )
                             .item(
-                                PopupMenuItem::new("Refresh Catalog")
+                                PopupMenuItem::new("Refresh This Schema")
+                                    .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(cb) = &cb_ref_sc {
+                                            cb(cfg_ref_sc.clone(), sc_ref.clone(), cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Refresh All Schemas")
                                     .icon(Icon::empty().path("icons/refresh-cw.svg"))
                                     .on_click(move |_, window, cx| {
                                         if let Some(cb) = &cb_ref {

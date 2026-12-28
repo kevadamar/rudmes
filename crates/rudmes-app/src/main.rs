@@ -1148,16 +1148,32 @@ fn main() -> Result<()> {
                                 });
                                 return;
                             }
+                            let ds_is_prod = cfg.env_tag.is_production();
                             br_ref.spawn_to_gpui(
                                 cx,
                                 move |_| async move {
-                                    let session = mgr.ensure_connected(&cfg, None).await?;
+                                    let meta_session = mgr.open_metadata_session(&cfg).await?;
                                     let driver = mgr.driver(cfg.dialect)?;
-                                    orch.introspect_all(&cfg, driver.as_ref(), session.as_ref())
-                                        .await
+                                    let res = orch
+                                        .introspect_all(
+                                            &cfg,
+                                            driver.as_ref(),
+                                            meta_session.handle(),
+                                        )
+                                        .await;
+                                    meta_session.close().await;
+                                    res
                                 },
                                 move |res, cx| {
                                     let payload = match res {
+                                        Ok(0) if ds_is_prod => RefreshResult {
+                                            ds_id,
+                                            ds_name: ds_name.clone(),
+                                            ok: true,
+                                            message: format!(
+                                                "Synced schemas for '{ds_name}' (PROD lazy mode — expand a schema to load tables)"
+                                            ),
+                                        },
                                         Ok(count) => RefreshResult {
                                             ds_id,
                                             ds_name: ds_name.clone(),
@@ -1192,15 +1208,18 @@ fn main() -> Result<()> {
                             br_schema.spawn_to_gpui(
                                 cx,
                                 move |_| async move {
-                                    let session = mgr.ensure_connected(&cfg, None).await?;
+                                    let meta_session = mgr.open_metadata_session(&cfg).await?;
                                     let driver = mgr.driver(cfg.dialect)?;
-                                    orch.introspect_schema(
-                                        &cfg,
-                                        driver.as_ref(),
-                                        session.as_ref(),
-                                        &schema_name,
-                                    )
-                                    .await
+                                    let res = orch
+                                        .introspect_schema(
+                                            &cfg,
+                                            driver.as_ref(),
+                                            meta_session.handle(),
+                                            &schema_name,
+                                        )
+                                        .await;
+                                    meta_session.close().await;
+                                    res
                                 },
                                 move |res, cx| {
                                     let payload = match res {
