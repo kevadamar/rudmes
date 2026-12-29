@@ -141,9 +141,9 @@ pub fn open_command_palette(window: &mut Window, cx: &mut App) {
                     )
                     .item(
                         CommandItem::new()
-                            .label("Format SQL")
+                            .label("Format SQL / Selection")
                             .icon(Icon::empty().path("icons/file-text.svg"))
-                            .keywords(["prettify", "reformat", "indent"])
+                            .keywords(["prettify", "reformat", "indent", "selection"])
                             .action(Box::new(FormatSql)),
                     )
                     .item(

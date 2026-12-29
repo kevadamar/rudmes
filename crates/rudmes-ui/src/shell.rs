@@ -3953,8 +3953,15 @@ impl Render for WorkspaceShell {
             }))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
                 if let Some(con) = this.active_or_last_console() {
-                    con.update(cx, |c, cx| c.format_buffer(window, cx));
-                    this.set_notice("Formatted SQL buffer", cx);
+                    let only_sel = con.update(cx, |c, cx| c.format_buffer(window, cx));
+                    this.set_notice(
+                        if only_sel {
+                            "Formatted selected SQL"
+                        } else {
+                            "Formatted SQL buffer"
+                        },
+                        cx,
+                    );
                 }
             }))
             .on_action(cx.listener(|this, _: &ScrollFromEditor, window, cx| {
