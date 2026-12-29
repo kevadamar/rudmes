@@ -163,10 +163,37 @@ struct MySqlCancelHandle {
 #[async_trait]
 impl CancelHandle for MySqlCancelHandle {
     async fn cancel(&self) -> Result<()> {
-        let mut ctrl = self.pool.get_conn().await.map_err(map_mysql_err)?;
-        ctrl.query_drop(format!("KILL QUERY {}", self.conn_id))
+        let fut = async {
+            let mut ctrl = self.pool.get_conn().await.map_err(map_mysql_err)?;
+            ctrl.query_drop(format!("KILL QUERY {}", self.conn_id))
+                .await
+                .map_err(map_mysql_err)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(4), fut)
             .await
-            .map_err(map_mysql_err)
+            .map_err(|_| {
+                AppError::new(
+                    ErrorCode::QueryCancelled,
+                    "Timed out sending KILL QUERY to MySQL server",
+                )
+            })?
+    }
+
+    async fn force_kill(&self) -> Result<()> {
+        let fut = async {
+            let mut ctrl = self.pool.get_conn().await.map_err(map_mysql_err)?;
+            ctrl.query_drop(format!("KILL CONNECTION {}", self.conn_id))
+                .await
+                .map_err(map_mysql_err)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(4), fut)
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    ErrorCode::QueryCancelled,
+                    "Timed out sending KILL CONNECTION to MySQL server",
+                )
+            })?
     }
 }
 

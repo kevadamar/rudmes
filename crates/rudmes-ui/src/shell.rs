@@ -34,7 +34,7 @@ use crate::panels::{
 use crate::param_dialog::open_param_dialog;
 use crate::phase5_dialogs::open_modify_table_dialog;
 use crate::quick_doc::open_quick_doc_dialog;
-use crate::results_panel::{ResultTab, ResultsPanel};
+use crate::results_panel::{ExecutingQueryState, ResultTab, ResultsPanel};
 use crate::safety_dialogs::{
     QuitChoice, open_destructive_confirm_dialog, open_quit_confirm_dialog,
 };
@@ -74,7 +74,8 @@ use rudmes_storage::{CatalogStore, DataSourceScope, DataSourceStore, HistoryStor
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Result returned from an async catalog introspection refresh.
 #[derive(Debug, Clone)]
@@ -97,6 +98,8 @@ pub struct QueryRunOutcome {
     pub fetch_ms: f64,
     pub error: Option<String>,
     pub error_location: Option<ErrorLocation>,
+    pub timed_out: bool,
+    pub cancelled: bool,
     pub is_append: bool,
     pub is_done: bool,
 }
@@ -150,6 +153,8 @@ pub type ParseUrlHook =
     Arc<dyn Fn(&str) -> Result<(DataSourceConfig, Option<SecretString>), String> + Send + Sync>;
 pub type SessionActionHook =
     Arc<dyn Fn(DataSourceId, Box<dyn FnOnce(Result<(), String>, &mut App) + 'static>, &mut App)>;
+pub type ForceStopHook =
+    Arc<dyn Fn(DataSourceId, Box<dyn FnOnce(Result<bool, String>, &mut App) + 'static>, &mut App)>;
 pub type TxHook = Arc<
     dyn Fn(DataSourceConfig, Box<dyn FnOnce(Result<(), String>, &mut App) + 'static>, &mut App),
 >;
@@ -207,6 +212,7 @@ pub struct ShellHooks {
     pub fetch_store: Option<FetchStoreHook>,
     pub explain_sql: Option<ExplainSqlHook>,
     pub cancel_query: Option<SessionActionHook>,
+    pub force_stop_query: Option<ForceStopHook>,
     pub begin_tx: Option<TxHook>,
     pub commit_tx: Option<SessionActionHook>,
     pub rollback_tx: Option<SessionActionHook>,
@@ -258,6 +264,7 @@ impl Default for ShellHooks {
             fetch_store: None,
             explain_sql: None,
             cancel_query: None,
+            force_stop_query: None,
             begin_tx: None,
             commit_tx: None,
             rollback_tx: None,
@@ -273,6 +280,16 @@ impl Default for ShellHooks {
             has_ai_api_key: Arc::new(|| false),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRunInfo {
+    ds_id: DataSourceId,
+    ds_name: String,
+    started_at: Instant,
+    timeout_secs: u64,
+    cancelling: bool,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 /// Root workspace view combining TitleBar, DockArea, and StatusBar.
@@ -295,6 +312,8 @@ pub struct WorkspaceShell {
     consoles: Vec<(String, WeakEntity<SqlConsolePanel>)>,
     grids: Vec<(String, WeakEntity<DataGridPanel>)>,
     active_grid_id: Option<String>,
+    active_runs: HashMap<String, ActiveRunInfo>,
+    status_timer_task: Option<gpui::Task<()>>,
     next_console_num: usize,
     next_grid_num: usize,
     store: Option<StateStore>,
@@ -544,7 +563,10 @@ impl WorkspaceShell {
         let results = cx.new(|cx| {
             let weak_jump = weak_shell.clone();
             let weak_ref = weak_shell.clone();
-            ResultsPanel::new(
+            let weak_stop = weak_shell.clone();
+            let weak_fstop = weak_shell.clone();
+            let weak_retry = weak_shell.clone();
+            let mut panel = ResultsPanel::new(
                 Some(Rc::new(move |src_tab, line, col, msg, window, cx| {
                     let weak = weak_jump.clone();
                     window.defer(cx, move |window, cx| {
@@ -568,7 +590,36 @@ impl WorkspaceShell {
                     });
                 })),
                 cx,
-            )
+            );
+            panel.set_execution_callbacks(
+                Some(Rc::new(move |ds_id, cx| {
+                    let weak = weak_stop.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| this.cancel_ds_query(ds_id, cx));
+                    });
+                })),
+                Some(Rc::new(move |ds_id, cx| {
+                    let weak = weak_fstop.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| this.force_stop_ds_query(ds_id, cx));
+                    });
+                })),
+                Some(Rc::new(
+                    move |tab_id, sql, ds_opt, params, next_timeout, _window, cx| {
+                        let weak = weak_retry.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                let mut ds_mut = ds_opt;
+                                if let Some(d) = ds_mut.as_mut() {
+                                    d.query_timeout_secs = Some(next_timeout);
+                                }
+                                this.refresh_result_tab(tab_id, sql, ds_mut, params, cx);
+                            });
+                        });
+                    },
+                )),
+            );
+            panel
         });
         let services = cx.new(|cx| ServicesPanel::new(services_callbacks, cx));
         let output = cx.new(|cx| OutputPanel::new(output_log.clone(), cx));
@@ -798,6 +849,8 @@ impl WorkspaceShell {
             consoles: Vec::new(),
             grids: Vec::new(),
             active_grid_id: None,
+            active_runs: HashMap::new(),
+            status_timer_task: None,
             next_console_num: 1,
             next_grid_num: 1,
             store,
@@ -882,6 +935,15 @@ impl WorkspaceShell {
                     let w = w.clone();
                     cx.defer(move |cx| {
                         let _ = w.update(cx, |this, cx| this.cancel_ds_query(ds_id, cx));
+                    });
+                }
+            })),
+            on_force_cancel: Some(Rc::new({
+                let w = weak.clone();
+                move |ds_id, cx| {
+                    let w = w.clone();
+                    cx.defer(move |cx| {
+                        let _ = w.update(cx, |this, cx| this.force_stop_ds_query(ds_id, cx));
                     });
                 }
             })),
@@ -1756,15 +1818,78 @@ impl WorkspaceShell {
             return;
         }
 
+        let timeout_secs = ds.effective_query_timeout_secs();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.register_active_run(
+            tab_id.clone(),
+            ActiveRunInfo {
+                ds_id: ds.id,
+                ds_name: ds.name.clone(),
+                started_at: Instant::now(),
+                timeout_secs,
+                cancelling: false,
+                cancel_flag: cancel_flag.clone(),
+            },
+            cx,
+        );
+
         if let Some(con) = self.find_console(&tab_id) {
-            con.update(cx, |c, cx| c.set_running(true, cx));
+            con.update(cx, |c, cx| {
+                c.set_running_with_meta(true, timeout_secs, Some((1, stmts.len())), cx)
+            });
         }
 
-        self.dispatch_statement_at(tab_id, Rc::new(stmts), 0, ds, Rc::new(param_vals), cx);
+        self.dispatch_statement_at(
+            tab_id,
+            Rc::new(stmts),
+            0,
+            ds,
+            Rc::new(param_vals),
+            cancel_flag,
+            cx,
+        );
+    }
+
+    fn register_active_run(&mut self, key: String, info: ActiveRunInfo, cx: &mut Context<Self>) {
+        self.active_runs.insert(key, info);
+        if self.status_timer_task.is_none() {
+            self.status_timer_task = Some(cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let keep = weak
+                        .update(cx, |this, cx| {
+                            if !this.active_runs.is_empty() {
+                                cx.notify();
+                                true
+                            } else {
+                                this.status_timer_task = None;
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    fn finish_active_run(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.active_runs.remove(key);
+        if self.active_runs.is_empty() {
+            self.status_timer_task = None;
+            self.results.update(cx, |r, cx| r.clear_executing(cx));
+        }
+        cx.notify();
     }
 
     /// Executes statements strictly sequentially (stmt N completes before stmt N+1 starts,
-    /// halting on error), opening a separate Results tab for each statement in a multi-statement run.
+    /// halting on error or cancellation), opening a separate Results tab for each statement.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_statement_at(
         &mut self,
         tab_id: String,
@@ -1772,15 +1897,25 @@ impl WorkspaceShell {
         idx: usize,
         ds: DataSourceConfig,
         param_vals: Rc<HashMap<String, String>>,
+        cancel_flag: Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) {
         let Some(exec_hook) = self.hooks.execute_sql.clone() else {
+            self.finish_active_run(&tab_id, cx);
             return;
         };
+        if cancel_flag.load(Ordering::SeqCst) {
+            if let Some(con) = self.find_console(&tab_id) {
+                con.update(cx, |c, cx| c.set_running(false, cx));
+            }
+            self.finish_active_run(&tab_id, cx);
+            return;
+        }
         let Some(stmt_sql) = stmts.get(idx).cloned() else {
             if let Some(con) = self.find_console(&tab_id) {
                 con.update(cx, |c, cx| c.set_running(false, cx));
             }
+            self.finish_active_run(&tab_id, cx);
             return;
         };
 
@@ -1790,6 +1925,27 @@ impl WorkspaceShell {
             bind_parameters(&stmt_sql, ds.dialect, &param_vals)
         };
         let total = stmts.len();
+        let timeout_secs = ds.effective_query_timeout_secs();
+        if let Some(con) = self.find_console(&tab_id) {
+            con.update(cx, |c, cx| {
+                c.set_running_with_meta(true, timeout_secs, Some((idx + 1, total)), cx)
+            });
+        }
+        self.results.update(cx, |r, cx| {
+            r.set_executing(
+                ExecutingQueryState {
+                    ds_id: ds.id,
+                    ds_name: ds.name.clone(),
+                    sql_preview: bound_sql.clone(),
+                    started_at: Instant::now(),
+                    timeout_secs,
+                    stmt_index: idx,
+                    stmt_total: total,
+                    cancelling: false,
+                },
+                cx,
+            );
+        });
         let reuse_unpinned = idx == 0;
         let weak = cx.weak_entity();
         let tid = tab_id.clone();
@@ -1797,6 +1953,7 @@ impl WorkspaceShell {
         let bound_vals_for_tab = bound_vals.clone();
         let stream_tab_id = Rc::new(std::cell::Cell::new(None::<u64>));
         let streamed_rows = Rc::new(std::cell::Cell::new(0usize));
+        let cancel_flag_cb = cancel_flag.clone();
 
         exec_hook(
             ds_c.clone(),
@@ -1838,6 +1995,8 @@ impl WorkspaceShell {
                             fetch_ms: outcome.fetch_ms,
                             error: outcome.error.clone(),
                             error_location: outcome.error_location,
+                            timed_out: outcome.timed_out,
+                            timed_out_secs: outcome.timed_out.then_some(timeout_secs),
                             source_tab_id: Some(tid.clone()),
                         };
                         let assigned = this
@@ -1856,6 +2015,10 @@ impl WorkspaceShell {
 
                     let status = if outcome.error.is_none() {
                         "ok"
+                    } else if outcome.timed_out {
+                        "timeout"
+                    } else if outcome.cancelled {
+                        "cancelled"
                     } else {
                         "error"
                     };
@@ -1876,29 +2039,39 @@ impl WorkspaceShell {
                     }
                     this.history.update(cx, |h, cx| h.reload(cx));
 
-                    if let Some(err) = outcome.error {
+                    if outcome.cancelled || outcome.timed_out || outcome.error.is_some() {
                         if let Some(con) = this.find_console(&tid) {
                             con.update(cx, |c, cx| c.set_running(false, cx));
                         }
+                        this.finish_active_run(&tid, cx);
+                        let err = outcome
+                            .error
+                            .unwrap_or_else(|| "Query cancelled".to_string());
                         let msg = if total > 1 {
                             format!("Stopped at statement {}/{total}: {err}", idx + 1)
                         } else {
                             err
                         };
-                        this.push_log(OutputLevel::Error, msg.clone());
+                        let lvl = if outcome.timed_out || outcome.cancelled {
+                            OutputLevel::Warn
+                        } else {
+                            OutputLevel::Error
+                        };
+                        this.push_log(lvl, msg.clone());
                         this.status_message = SharedString::from(msg);
                         this.refresh_services(cx);
                         this.refresh_telemetry(cx);
                         return;
                     }
 
-                    if idx + 1 < total {
+                    if idx + 1 < total && !cancel_flag_cb.load(Ordering::SeqCst) {
                         let next_idx = idx + 1;
                         let weak_next = cx.weak_entity();
                         let tid_next = tid.clone();
                         let stmts_next = stmts.clone();
                         let ds_next = ds_c.clone();
                         let params_next = param_vals.clone();
+                        let cflag_next = cancel_flag_cb.clone();
                         this.set_notice(format!("Running statement {}/{total}…", next_idx + 1), cx);
                         cx.defer(move |cx| {
                             let _ = weak_next.update(cx, |this, cx| {
@@ -1908,6 +2081,7 @@ impl WorkspaceShell {
                                     next_idx,
                                     ds_next,
                                     params_next,
+                                    cflag_next,
                                     cx,
                                 );
                             });
@@ -1918,6 +2092,7 @@ impl WorkspaceShell {
                     if let Some(con) = this.find_console(&tid) {
                         con.update(cx, |c, cx| c.set_running(false, cx));
                     }
+                    this.finish_active_run(&tid, cx);
                     let summary = if total > 1 {
                         format!(
                             "Executed {total} statements (last in {:.1} ms, {} rows)",
@@ -1956,8 +2131,36 @@ impl WorkspaceShell {
             self.set_notice("Query executor hook unavailable", cx);
             return;
         };
-        self.results
-            .update(cx, |r, cx| r.set_tab_refreshing(tab_id, true, cx));
+        let run_key = format!("refresh-tab-{tab_id}");
+        let timeout_secs = ds.effective_query_timeout_secs();
+        self.register_active_run(
+            run_key.clone(),
+            ActiveRunInfo {
+                ds_id: ds.id,
+                ds_name: ds.name.clone(),
+                started_at: Instant::now(),
+                timeout_secs,
+                cancelling: false,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            },
+            cx,
+        );
+        self.results.update(cx, |r, cx| {
+            r.set_tab_refreshing(tab_id, true, cx);
+            r.set_executing(
+                ExecutingQueryState {
+                    ds_id: ds.id,
+                    ds_name: ds.name.clone(),
+                    sql_preview: sql.clone(),
+                    started_at: Instant::now(),
+                    timeout_secs,
+                    stmt_index: 0,
+                    stmt_total: 1,
+                    cancelling: false,
+                },
+                cx,
+            );
+        });
         self.set_notice("Refreshing active result tab…", cx);
 
         let weak = cx.weak_entity();
@@ -1984,6 +2187,8 @@ impl WorkspaceShell {
                                 outcome.fetch_ms,
                                 outcome.error.clone(),
                                 outcome.error_location,
+                                outcome.timed_out,
+                                outcome.timed_out.then_some(timeout_secs),
                                 outcome.is_done,
                                 cx,
                             );
@@ -2008,6 +2213,7 @@ impl WorkspaceShell {
                     if !outcome.is_done {
                         return;
                     }
+                    this.finish_active_run(&run_key, cx);
                     let status = if outcome.error.is_none() {
                         "ok"
                     } else {
@@ -2113,6 +2319,33 @@ impl WorkspaceShell {
     }
 
     fn cancel_ds_query(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
+        let mut already_cancelling = false;
+        for info in self.active_runs.values_mut() {
+            if info.ds_id == ds_id {
+                info.cancel_flag.store(true, Ordering::SeqCst);
+                if info.cancelling {
+                    already_cancelling = true;
+                }
+                info.cancelling = true;
+            }
+        }
+        if already_cancelling {
+            self.force_stop_ds_query(ds_id, cx);
+            return;
+        }
+        self.results
+            .update(cx, |r, cx| r.mark_executing_cancelling(ds_id, cx));
+        for (_, w) in &self.consoles {
+            if let Some(con) = w.upgrade()
+                && con.read(cx).data_source().is_some_and(|d| d.id == ds_id)
+            {
+                con.update(cx, |c, cx| c.mark_cancelling(cx));
+            }
+        }
+        self.set_notice(
+            "Cancelling query on server… (click Force Stop if stuck)",
+            cx,
+        );
         if let Some(hook) = self.hooks.cancel_query.clone() {
             let weak = cx.weak_entity();
             hook(
@@ -2121,8 +2354,72 @@ impl WorkspaceShell {
                     let _ = weak.update(cx, |this, cx| match res {
                         Ok(()) => this.set_notice("Sent server-side query cancel", cx),
                         Err(err) => {
-                            this.push_log(OutputLevel::Warn, format!("Cancel failed: {err}"))
+                            this.push_log(OutputLevel::Warn, format!("Cancel failed: {err}"));
+                            this.set_notice(
+                                format!("Soft cancel failed ({err}) — click Force Stop to terminate session"),
+                                cx,
+                            );
                         }
+                    });
+                }),
+                cx,
+            );
+        }
+    }
+
+    fn force_stop_ds_query(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
+        let keys_to_drop: Vec<String> = self
+            .active_runs
+            .iter()
+            .filter(|(_, info)| info.ds_id == ds_id)
+            .map(|(k, info)| {
+                info.cancel_flag.store(true, Ordering::SeqCst);
+                k.clone()
+            })
+            .collect();
+        for k in keys_to_drop {
+            self.finish_active_run(&k, cx);
+        }
+        for (_, w) in &self.consoles {
+            if let Some(con) = w.upgrade()
+                && con.read(cx).data_source().is_some_and(|d| d.id == ds_id)
+            {
+                con.update(cx, |c, cx| c.set_running(false, cx));
+            }
+        }
+        self.set_notice("Force-interrupting DB query & closing stuck socket…", cx);
+        if let Some(hook) = self.hooks.force_stop_query.clone() {
+            let weak = cx.weak_entity();
+            hook(
+                ds_id,
+                Box::new(move |res, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(true) => {
+                                let msg = "Force-stopped query during Manual Transaction — session marked BROKEN (tx rolled back by server; reset in Services before reconnecting)";
+                                this.push_log(OutputLevel::Warn, msg.to_string());
+                                this.set_notice(msg, cx);
+                            }
+                            Ok(false) => {
+                                this.push_log(
+                                    OutputLevel::Warn,
+                                    "Force-stopped query & cleanly reset connection".to_string(),
+                                );
+                                this.set_notice(
+                                    "Force-stopped query & reset session cleanly",
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                this.push_log(
+                                    OutputLevel::Error,
+                                    format!("Force stop failed: {err}"),
+                                );
+                                this.set_notice(format!("Force stop error: {err}"), cx);
+                            }
+                        }
+                        this.refresh_services(cx);
+                        this.refresh_telemetry(cx);
                     });
                 }),
                 cx,
@@ -3048,6 +3345,21 @@ impl WorkspaceShell {
             None
         };
 
+        let active_run_badge = self.active_runs.values().next().map(|run| {
+            let elapsed = run.started_at.elapsed().as_secs_f64();
+            let text = if run.cancelling {
+                format!("Cancelling {} ({elapsed:.1}s)…", run.ds_name)
+            } else if run.timeout_secs > 0 {
+                format!(
+                    "Running on {} • {elapsed:.1}s / {}s",
+                    run.ds_name, run.timeout_secs
+                )
+            } else {
+                format!("Running on {} • {elapsed:.1}s", run.ds_name)
+            };
+            (run.ds_id, run.cancelling, text)
+        });
+
         StatusBar::new()
             .left(
                 h_flex()
@@ -3102,16 +3414,52 @@ impl WorkspaceShell {
                             .rounded_full()
                             .border_1()
                             .border_color(ink)
-                            .bg(success)
+                            .bg(if active_run_badge.is_some() {
+                                theme.warning
+                            } else {
+                                success
+                            })
                             .ml_1(),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(fg)
-                            .child(self.status_message.clone()),
-                    ),
+                    .when_some(active_run_badge, |row, (ds_id, is_cancelling, label)| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .font_features(tabular_nums())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if is_cancelling {
+                                    theme.danger
+                                } else {
+                                    theme.warning
+                                })
+                                .child(label),
+                        )
+                        .child(
+                            Button::new("sb-stop-query")
+                                .danger()
+                                .xsmall()
+                                .icon(Icon::empty().path("icons/square.svg"))
+                                .label(if is_cancelling { "Force Stop" } else { "Stop" })
+                                .tooltip("Stop active query (⌘F2)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_cancelling {
+                                        this.force_stop_ds_query(ds_id, cx);
+                                    } else {
+                                        this.cancel_ds_query(ds_id, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .when(self.active_runs.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .child(self.status_message.clone()),
+                        )
+                    }),
             )
             .right(
                 h_flex()

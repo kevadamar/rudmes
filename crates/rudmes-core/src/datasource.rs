@@ -180,6 +180,12 @@ pub enum IntrospectionLevel {
     Level3,
 }
 
+/// Default query auto-stop threshold (seconds) for local/dev/staging data sources.
+pub const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 60;
+
+/// Default stricter query auto-stop threshold (seconds) for Production data sources.
+pub const DEFAULT_PROD_QUERY_TIMEOUT_SECS: u64 = 45;
+
 /// Persisted, Git-safe configuration for a single data source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataSourceConfig {
@@ -206,6 +212,12 @@ pub struct DataSourceConfig {
     pub auto_commit: bool,
     /// Idle auto-disconnect timeout in seconds (`0` disables reaper).
     pub idle_timeout_secs: u64,
+    /// Auto-stop threshold in seconds for running queries:
+    /// - `None` uses environment default (`45s` on Production, `60s` otherwise)
+    /// - `Some(0)` disables automatic timeout (manual Stop still works)
+    /// - `Some(n)` stops queries running longer than `n` seconds.
+    #[serde(default)]
+    pub query_timeout_secs: Option<u64>,
     /// When `true`, query literals are scrubbed before writing to query history.
     pub disable_literal_history: bool,
     pub introspection_level: IntrospectionLevel,
@@ -243,9 +255,20 @@ impl DataSourceConfig {
             read_only: false,
             auto_commit: true,
             idle_timeout_secs: 900,
+            query_timeout_secs: None,
             disable_literal_history: false,
             introspection_level: IntrospectionLevel::Auto,
             startup_script: None,
+        }
+    }
+
+    /// Returns the effective query auto-stop threshold in seconds (`0` = disabled).
+    #[must_use]
+    pub const fn effective_query_timeout_secs(&self) -> u64 {
+        match self.query_timeout_secs {
+            Some(secs) => secs,
+            None if self.env_tag.is_production() => DEFAULT_PROD_QUERY_TIMEOUT_SECS,
+            None => DEFAULT_QUERY_TIMEOUT_SECS,
         }
     }
 
@@ -296,5 +319,19 @@ mod tests {
         assert!(cfg.disable_literal_history);
         assert_eq!(cfg.tls_mode, TlsMode::Require);
         assert!(cfg.secret_key_id.is_none());
+        assert_eq!(
+            cfg.effective_query_timeout_secs(),
+            DEFAULT_PROD_QUERY_TIMEOUT_SECS
+        );
+
+        let mut local = DataSourceConfig::new("local-pg", DialectId::PostgreSql);
+        assert_eq!(
+            local.effective_query_timeout_secs(),
+            DEFAULT_QUERY_TIMEOUT_SECS
+        );
+        local.query_timeout_secs = Some(0);
+        assert_eq!(local.effective_query_timeout_secs(), 0);
+        local.query_timeout_secs = Some(90);
+        assert_eq!(local.effective_query_timeout_secs(), 90);
     }
 }

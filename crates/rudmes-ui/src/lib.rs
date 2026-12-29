@@ -45,14 +45,14 @@ pub use connection_dialog::{ConnectionTestResult, SaveDataSourceRequest};
 pub use data_grid::{DataGridCallbacks, DataGridPanel, GridSource, SelectedCellInfo};
 pub use notebook_panel::{NotebookCellKind, NotebookCellOutput, SqlNotebookPanel};
 pub use panels::{ExplainViewNode, ServiceRow};
-pub use results_panel::ResultTab;
+pub use results_panel::{ExecutingQueryState, ResultTab};
 pub use safety_dialogs::{QuitChoice, TofuChoice, open_ssh_tofu_dialog};
 pub use settings_dialog::{
     AiBackendKind, AiSettingsConfig, AiSettingsSaveRequest, CopilotAuthCallbacks,
     CopilotAuthUiState, CopilotDeviceCodeInfo, SettingsTab, open_settings_dialog,
 };
 pub use shell::{
-    AiPromptHook, QueryRunOutcome, RefreshResult, SaveAiSettingsHook, ShellHooks,
+    AiPromptHook, ForceStopHook, QueryRunOutcome, RefreshResult, SaveAiSettingsHook, ShellHooks,
     TelemetrySnapshot, WorkspaceShell,
 };
 pub use sql_console::{InlineCompletionHook, InlineCompletionRequest};

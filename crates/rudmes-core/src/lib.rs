@@ -16,8 +16,8 @@ pub mod secret;
 pub mod value;
 
 pub use datasource::{
-    DataSourceConfig, DataSourceId, EnvironmentTag, IntrospectionLevel, SshAuthKind, SshConfig,
-    TlsMode,
+    DEFAULT_PROD_QUERY_TIMEOUT_SECS, DEFAULT_QUERY_TIMEOUT_SECS, DataSourceConfig, DataSourceId,
+    EnvironmentTag, IntrospectionLevel, SshAuthKind, SshConfig, TlsMode,
 };
 pub use dialect::DialectId;
 pub use error::{AppError, ErrorCode, ErrorLocation, Result};

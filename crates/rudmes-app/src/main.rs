@@ -14,7 +14,7 @@ use gpui::{
 };
 use gpui_component::theme::ThemeMode;
 use gpui_component::{Root, TitleBar};
-use rudmes_core::{DataSourceConfig, DialectId};
+use rudmes_core::{DataSourceConfig, DataSourceId, DialectId};
 use rudmes_crypto::{EncryptedVaultStore, KeychainStore, SecretStore, default_secret_key_id};
 use rudmes_driver::{ConnectionManager, DriverRegistry, SessionState, parse_connection_url};
 use rudmes_driver_mysql::MySqlDriver;
@@ -33,10 +33,64 @@ use rudmes_ui::{
     ToggleLeftDock, ToggleRightDock, ToggleTheme, WorkspaceShell, ZoomIn, ZoomOut, ZoomReset,
     apply_rudmes_theme, default_key_bindings, open_ssh_tofu_dialog,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_bridge::TokioBridge;
+use tokio_util::sync::CancellationToken;
+
+/// Tracks active streaming query cancellation tokens per Data Source so
+/// Stop (`⌘F2`), Force Stop, and Auto-Timeout Watchdog abort both server & client cleanly.
+#[derive(Clone, Default)]
+struct ActiveExecutions {
+    inner: Arc<parking_lot::Mutex<HashMap<DataSourceId, ActiveExecTokens>>>,
+}
+
+#[derive(Clone)]
+struct ActiveExecTokens {
+    soft: CancellationToken,
+    force: CancellationToken,
+}
+
+impl ActiveExecutions {
+    fn register(&self, ds_id: DataSourceId) -> ActiveExecTokens {
+        let tokens = ActiveExecTokens {
+            soft: CancellationToken::new(),
+            force: CancellationToken::new(),
+        };
+        self.inner.lock().insert(ds_id, tokens.clone());
+        tokens
+    }
+
+    fn cancel_soft(&self, ds_id: DataSourceId) {
+        if let Some(tok) = self.inner.lock().get(&ds_id) {
+            tok.soft.cancel();
+        }
+    }
+
+    fn cancel_force(&self, ds_id: DataSourceId) {
+        if let Some(tok) = self.inner.lock().get(&ds_id) {
+            tok.soft.cancel();
+            tok.force.cancel();
+        }
+    }
+
+    fn remove(&self, ds_id: DataSourceId) {
+        self.inner.lock().remove(&ds_id);
+    }
+}
+
+struct ActiveExecGuard {
+    registry: ActiveExecutions,
+    ds_id: DataSourceId,
+}
+
+impl Drop for ActiveExecGuard {
+    fn drop(&mut self) {
+        self.registry.remove(self.ds_id);
+    }
+}
 
 fn parse_smoke_exit_ms() -> Option<u64> {
     let mut args = std::env::args().skip(1);
@@ -981,12 +1035,18 @@ fn main() -> Result<()> {
             let intro_demo = introspector_for_hooks.clone();
             let br_exec = bridge_for_hooks.clone();
             let mgr_exec = manager_for_hooks.clone();
+            let active_execs = ActiveExecutions::default();
+            let execs_for_run = active_execs.clone();
+            let execs_for_cancel = active_execs.clone();
+            let execs_for_force = active_execs;
             let br_fetch = bridge_for_hooks.clone();
             let mgr_fetch = manager_for_hooks.clone();
             let br_exp = bridge_for_hooks.clone();
             let mgr_exp = manager_for_hooks.clone();
             let br_cancel = bridge_for_hooks.clone();
             let mgr_cancel = manager_for_hooks.clone();
+            let br_force = bridge_for_hooks.clone();
+            let mgr_force = manager_for_hooks.clone();
             let br_btx = bridge_for_hooks.clone();
             let mgr_btx = manager_for_hooks.clone();
             let br_ctx = bridge_for_hooks.clone();
@@ -1343,96 +1403,244 @@ fn main() -> Result<()> {
                 }),
                 execute_sql: Some(Arc::new(move |cfg, sql, params, mut done, cx| {
                     let mgr = mgr_exec.clone();
+                    let exec_reg = execs_for_run.clone();
                     let title = extract_result_tab_title(&sql);
                     let sql_for_task = sql.clone();
                     let title_for_task = title.clone();
+                    let ds_id = cfg.id;
+                    let timeout_secs = cfg.effective_query_timeout_secs();
                     br_exec.spawn_stream_to_gpui(
                         cx,
                         16,
-                        move |_token, ui_tx| async move {
+                        move |bridge_token, ui_tx| async move {
                             let t0 = Instant::now();
+                            let tokens = exec_reg.register(ds_id);
+                            let _exec_guard = ActiveExecGuard {
+                                registry: exec_reg.clone(),
+                                ds_id,
+                            };
+
                             let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel(16);
                             let mgr_stream = mgr.clone();
                             let cfg_stream = cfg.clone();
                             let sql_stream = sql_for_task.clone();
-                            let producer = tokio::spawn(async move {
+                            let mut producer = tokio::spawn(async move {
                                 mgr_stream
-                                    .execute_stream(
+                                    .execute_stream_with_timeout(
                                         &cfg_stream,
                                         &sql_stream,
                                         &params,
+                                        Some(timeout_secs),
                                         batch_tx,
                                         None,
                                     )
                                     .await
                             });
 
+                            let deadline_fut = async {
+                                if timeout_secs > 0 {
+                                    tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            };
+                            tokio::pin!(deadline_fut);
+
                             let mut first_batch = true;
                             let mut saw_done = false;
                             let mut exec_ms = 0.0;
                             let mut last_affected = None;
-                            while let Some(item) = batch_rx.recv().await {
-                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                if first_batch {
-                                    exec_ms = elapsed_ms;
-                                }
-                                let fetch_ms = (elapsed_ms - exec_ms).max(0.0);
-                                match item {
-                                    Ok(batch) => {
-                                        saw_done = batch.done;
-                                        if batch.affected_rows.is_some() {
-                                            last_affected = batch.affected_rows;
+                            let mut timed_out = false;
+                            let mut cancelled = false;
+                            let mut force_stopped = false;
+
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    () = tokens.force.cancelled() => {
+                                        cancelled = true;
+                                        force_stopped = true;
+                                        producer.abort();
+                                        break;
+                                    }
+                                    () = tokens.soft.cancelled() => {
+                                        cancelled = true;
+                                        let _ = mgr.cancel_query(ds_id).await;
+                                        // Give the server up to 4s to unwind gracefully; escalate to
+                                        // Tier-2 force interrupt if still stuck or Force Stop clicked.
+                                        tokio::select! {
+                                            _ = &mut producer => {}
+                                            () = tokens.force.cancelled() => {
+                                                force_stopped = true;
+                                                producer.abort();
+                                            }
+                                            () = tokio::time::sleep(Duration::from_secs(4)) => {
+                                                force_stopped = true;
+                                                producer.abort();
+                                                let _ = mgr.force_interrupt(ds_id).await;
+                                            }
                                         }
-                                        let outcome = QueryRunOutcome {
-                                            title: title_for_task.clone(),
-                                            sql: sql_for_task.clone(),
-                                            columns: batch
-                                                .columns
-                                                .into_iter()
-                                                .map(|c| c.name)
-                                                .collect(),
-                                            rows: batch
-                                                .rows
-                                                .into_iter()
-                                                .map(|row| {
-                                                    row.into_iter()
-                                                        .map(|v| v.to_display_string())
-                                                        .collect()
-                                                })
-                                                .collect(),
-                                            affected_rows: batch.affected_rows,
-                                            exec_ms,
-                                            fetch_ms,
-                                            error: None,
-                                            error_location: None,
-                                            is_append: !first_batch,
-                                            is_done: batch.done,
+                                        break;
+                                    }
+                                    () = bridge_token.cancelled() => {
+                                        cancelled = true;
+                                        producer.abort();
+                                        let _ = mgr.cancel_query(ds_id).await;
+                                        break;
+                                    }
+                                    () = &mut deadline_fut => {
+                                        timed_out = true;
+                                        let _ = mgr.cancel_query(ds_id).await;
+                                        // 4s grace window for server-side cancel before escalating.
+                                        tokio::select! {
+                                            _ = &mut producer => {}
+                                            () = tokens.force.cancelled() => {
+                                                force_stopped = true;
+                                                producer.abort();
+                                            }
+                                            () = tokio::time::sleep(Duration::from_secs(4)) => {
+                                                force_stopped = true;
+                                                producer.abort();
+                                                let _ = mgr.force_interrupt(ds_id).await;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    maybe_item = batch_rx.recv() => {
+                                        let Some(item) = maybe_item else {
+                                            break;
                                         };
-                                        first_batch = false;
-                                        if ui_tx.send(outcome).await.is_err() {
-                                            producer.abort();
-                                            return;
+                                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                        if first_batch {
+                                            exec_ms = elapsed_ms;
+                                        }
+                                        let fetch_ms = (elapsed_ms - exec_ms).max(0.0);
+                                        match item {
+                                            Ok(batch) => {
+                                                saw_done = batch.done;
+                                                if batch.affected_rows.is_some() {
+                                                    last_affected = batch.affected_rows;
+                                                }
+                                                let outcome = QueryRunOutcome {
+                                                    title: title_for_task.clone(),
+                                                    sql: sql_for_task.clone(),
+                                                    columns: batch
+                                                        .columns
+                                                        .into_iter()
+                                                        .map(|c| c.name)
+                                                        .collect(),
+                                                    rows: batch
+                                                        .rows
+                                                        .into_iter()
+                                                        .map(|row| {
+                                                            row.into_iter()
+                                                                .map(|v| v.to_display_string())
+                                                                .collect()
+                                                        })
+                                                        .collect(),
+                                                    affected_rows: batch.affected_rows,
+                                                    exec_ms,
+                                                    fetch_ms,
+                                                    error: None,
+                                                    error_location: None,
+                                                    timed_out: false,
+                                                    cancelled: false,
+                                                    is_append: !first_batch,
+                                                    is_done: batch.done,
+                                                };
+                                                first_batch = false;
+                                                if ui_tx.send(outcome).await.is_err() {
+                                                    producer.abort();
+                                                    return;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = ui_tx
+                                                    .send(QueryRunOutcome {
+                                                        title: "Error".into(),
+                                                        sql: sql_for_task.clone(),
+                                                        columns: Vec::new(),
+                                                        rows: Vec::new(),
+                                                        affected_rows: None,
+                                                        exec_ms: elapsed_ms,
+                                                        fetch_ms: 0.0,
+                                                        error: Some(err.message),
+                                                        error_location: err.location,
+                                                        timed_out: false,
+                                                        cancelled: false,
+                                                        is_append: false,
+                                                        is_done: true,
+                                                    })
+                                                    .await;
+                                                return;
+                                            }
                                         }
                                     }
-                                    Err(err) => {
-                                        let _ = ui_tx
-                                            .send(QueryRunOutcome {
-                                                title: "Error".into(),
-                                                sql: sql_for_task.clone(),
-                                                columns: Vec::new(),
-                                                rows: Vec::new(),
-                                                affected_rows: None,
-                                                exec_ms: elapsed_ms,
-                                                fetch_ms: 0.0,
-                                                error: Some(err.message),
-                                                error_location: err.location,
-                                                is_append: false,
-                                                is_done: true,
-                                            })
-                                            .await;
-                                        return;
-                                    }
                                 }
+                            }
+
+                            if timed_out {
+                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let note = if force_stopped {
+                                    format!(
+                                        "Query auto-stopped after {timeout_secs}s threshold — server did not respond to soft cancel, session was force-interrupted to prevent DB server locks."
+                                    )
+                                } else {
+                                    format!(
+                                        "Query auto-stopped after {timeout_secs}s threshold (server-side cancel sent — no lingering lock)."
+                                    )
+                                };
+                                let _ = ui_tx
+                                    .send(QueryRunOutcome {
+                                        title: format!("Timeout ({timeout_secs}s)"),
+                                        sql: sql_for_task,
+                                        columns: Vec::new(),
+                                        rows: Vec::new(),
+                                        affected_rows: None,
+                                        exec_ms: elapsed_ms,
+                                        fetch_ms: 0.0,
+                                        error: Some(note),
+                                        error_location: None,
+                                        timed_out: true,
+                                        cancelled: false,
+                                        is_append: false,
+                                        is_done: true,
+                                    })
+                                    .await;
+                                return;
+                            }
+
+                            if cancelled {
+                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let msg = if force_stopped {
+                                    format!(
+                                        "Query force-stopped after {:.1}s (connection terminated cleanly).",
+                                        elapsed_ms / 1000.0
+                                    )
+                                } else {
+                                    format!(
+                                        "Query stopped by user after {:.1}s (server-side cancel sent).",
+                                        elapsed_ms / 1000.0
+                                    )
+                                };
+                                let _ = ui_tx
+                                    .send(QueryRunOutcome {
+                                        title: "Stopped".into(),
+                                        sql: sql_for_task,
+                                        columns: Vec::new(),
+                                        rows: Vec::new(),
+                                        affected_rows: None,
+                                        exec_ms: elapsed_ms,
+                                        fetch_ms: 0.0,
+                                        error: Some(msg),
+                                        error_location: None,
+                                        timed_out: false,
+                                        cancelled: true,
+                                        is_append: false,
+                                        is_done: true,
+                                    })
+                                    .await;
+                                return;
                             }
 
                             match producer.await {
@@ -1452,6 +1660,8 @@ fn main() -> Result<()> {
                                             fetch_ms: (elapsed_ms - exec_ms).max(0.0),
                                             error: None,
                                             error_location: None,
+                                            timed_out: false,
+                                            cancelled: false,
                                             is_append: !first_batch,
                                             is_done: true,
                                         })
@@ -1459,9 +1669,18 @@ fn main() -> Result<()> {
                                 }
                                 Ok(Err(err)) => {
                                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let lower = err.message.to_ascii_lowercase();
+                                    let server_timed_out = timeout_secs > 0
+                                        && (lower.contains("max_execution_time")
+                                            || lower.contains("maximum statement execution time")
+                                            || lower.contains("statement timeout"));
                                     let _ = ui_tx
                                         .send(QueryRunOutcome {
-                                            title: "Error".into(),
+                                            title: if server_timed_out {
+                                                format!("Timeout ({timeout_secs}s)")
+                                            } else {
+                                                "Error".into()
+                                            },
                                             sql: sql_for_task,
                                             columns: Vec::new(),
                                             rows: Vec::new(),
@@ -1470,6 +1689,8 @@ fn main() -> Result<()> {
                                             fetch_ms: 0.0,
                                             error: Some(err.message),
                                             error_location: err.location,
+                                            timed_out: server_timed_out,
+                                            cancelled: false,
                                             is_append: false,
                                             is_done: true,
                                         })
@@ -1488,6 +1709,8 @@ fn main() -> Result<()> {
                                             fetch_ms: 0.0,
                                             error: Some(format!("Query task failed: {join_err}")),
                                             error_location: None,
+                                            timed_out: false,
+                                            cancelled: false,
                                             is_append: false,
                                             is_done: true,
                                         })
@@ -1551,9 +1774,23 @@ fn main() -> Result<()> {
                 })),
                 cancel_query: Some(Arc::new(move |ds_id, done, cx| {
                     let mgr = mgr_cancel.clone();
+                    execs_for_cancel.cancel_soft(ds_id);
                     br_cancel.spawn_to_gpui(
                         cx,
-                        move |_| async move { mgr.cancel_query(ds_id).await.map_err(|e| e.to_string()) },
+                        move |_| async move {
+                            mgr.cancel_query(ds_id).await.map_err(|e| e.to_string())
+                        },
+                        move |res, cx| cx.update(|cx| done(res, cx)),
+                    );
+                })),
+                force_stop_query: Some(Arc::new(move |ds_id, done, cx| {
+                    let mgr = mgr_force.clone();
+                    execs_for_force.cancel_force(ds_id);
+                    br_force.spawn_to_gpui(
+                        cx,
+                        move |_| async move {
+                            mgr.force_interrupt(ds_id).await.map_err(|e| e.to_string())
+                        },
                         move |res, cx| cx.update(|cx| done(res, cx)),
                     );
                 })),
