@@ -58,6 +58,7 @@ rudmes-driver-clickhouse = { workspace = true, optional = true }
 rudmes-driver-tier3 = { workspace = true, optional = true }
 rudmes-ai = { workspace = true, optional = true }
 rudmes-introspect.workspace = true
+rudmes-io.workspace = true
 rudmes-grid.workspace = true
 rudmes-ui.workspace = true
 gpui.workspace = true

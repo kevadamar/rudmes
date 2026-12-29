@@ -10,6 +10,7 @@ pub mod dump;
 pub mod extractors;
 pub mod importer;
 pub mod script_extractor;
+pub mod sql_dump;
 
 pub use aggregators::{AggregatorKind, compute_all_aggregators};
 pub use copy_table::{
@@ -18,7 +19,9 @@ pub use copy_table::{
 };
 pub use datagrip_import::{DataGripImportReport, import_datagrip_xml};
 pub use dump::{
-    PreparedCliCommand, detect_cli_binary, dump_catalog_to_sql_folder, prepare_dump_command,
+    DumpContentMode, DumpEngine, DumpProgress, PreparedCliCommand, SqlDumpOptions, cli_tool_name,
+    detect_cli_binary, dump_catalog_to_sql_folder, prepare_dump_command,
+    prepare_dump_command_with_options, run_cli_dump,
 };
 pub use extractors::{CsvOptions, ExtractorFormat, export_to_file, extract_text, write_xlsx};
 pub use importer::{
@@ -28,3 +31,4 @@ pub use importer::{
 pub use script_extractor::{
     ScriptExtractor, ScriptLimits, run_script_aggregator, run_script_extractor,
 };
+pub use sql_dump::{format_sql_literal, run_builtin_sql_dump};

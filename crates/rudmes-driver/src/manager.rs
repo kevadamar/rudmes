@@ -77,8 +77,37 @@ impl ManagedSession {
     }
 }
 
-/// Short-lived read-only session dedicated to background catalog introspection so
-/// metadata queries never block or collide with the interactive SQL Console session.
+/// Resolved connection endpoint & credentials for executing external CLI dump tools
+/// (`mysqldump`, `pg_dump`, `sqlite3`) safely through an existing or temporary SSH tunnel.
+pub struct CliDumpEndpoint {
+    pub effective_host: String,
+    pub effective_port: u16,
+    pub password: Option<rudmes_core::SecretString>,
+    tunnel: Option<SshTunnel>,
+}
+
+impl std::fmt::Debug for CliDumpEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliDumpEndpoint")
+            .field("effective_host", &self.effective_host)
+            .field("effective_port", &self.effective_port)
+            .field("has_password", &self.password.is_some())
+            .field("owned_tunnel", &self.tunnel.is_some())
+            .finish()
+    }
+}
+
+impl CliDumpEndpoint {
+    /// Cleanly closes any temporary SSH tunnel opened exclusively for this CLI dump.
+    pub async fn close(self) {
+        if let Some(t) = self.tunnel {
+            t.close().await;
+        }
+    }
+}
+
+/// Short-lived read-only session dedicated to background catalog introspection or SQL dump
+/// so background reads never block or collide with the interactive SQL Console session.
 pub struct EphemeralSession {
     handle: Arc<dyn SessionHandle>,
     tunnel: Option<SshTunnel>,
@@ -411,6 +440,121 @@ impl ConnectionManager {
             handle,
             tunnel,
             owned: true,
+        })
+    }
+
+    /// Opens an isolated read-only session for streaming SQL database dumps without the short
+    /// 15-second metadata timeout, so large tables dump cleanly without locking Production or
+    /// blocking the interactive SQL Console session.
+    pub async fn open_dump_session(&self, config: &DataSourceConfig) -> Result<EphemeralSession> {
+        if matches!(config.dialect, DialectId::Sqlite | DialectId::DuckDb) {
+            let handle = self.ensure_connected(config, None).await?;
+            return Ok(EphemeralSession {
+                handle,
+                tunnel: None,
+                owned: false,
+            });
+        }
+
+        let existing_tunnel_addr = self
+            .sessions
+            .lock()
+            .get(&config.id)
+            .and_then(|s| s.tunnel.as_ref().map(SshTunnel::local_addr));
+
+        let (handle, tunnel) = if let Some(addr) = existing_tunnel_addr {
+            let password = match &config.secret_key_id {
+                Some(key_id) => self.secrets.get_secret(key_id)?,
+                None => None,
+            };
+            let driver = self.registry.get(config.dialect)?;
+            let ctx = ConnectContext {
+                config: config.clone(),
+                password,
+                ssh_secret: None,
+                effective_host: addr.ip().to_string(),
+                effective_port: addr.port(),
+                host_key_prompt: None,
+            };
+            let handle = driver.connect(ctx).await?;
+            (handle, None)
+        } else {
+            self.open_raw(config, None).await?
+        };
+
+        let _ = handle.set_read_only(true).await;
+        if matches!(
+            config.dialect,
+            DialectId::PostgreSql
+                | DialectId::CockroachDb
+                | DialectId::Greenplum
+                | DialectId::Redshift
+        ) {
+            let _ = handle.execute("SET SESSION lock_timeout = '5s'", &[]).await;
+        }
+        Ok(EphemeralSession {
+            handle,
+            tunnel,
+            owned: true,
+        })
+    }
+
+    /// Resolves host, port (opening/reusing an SSH tunnel when enabled), and Keychain/Vault
+    /// password for safe native CLI dump tools (`mysqldump`, `pg_dump`, `sqlite3`).
+    pub async fn prepare_cli_endpoint(&self, config: &DataSourceConfig) -> Result<CliDumpEndpoint> {
+        let password = match &config.secret_key_id {
+            Some(key_id) => self.secrets.get_secret(key_id)?,
+            None => None,
+        };
+        let mut effective_host = config
+            .host
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let mut effective_port = config
+            .port
+            .or_else(|| config.dialect.default_port())
+            .unwrap_or(0);
+
+        let existing_tunnel_addr = self
+            .sessions
+            .lock()
+            .get(&config.id)
+            .and_then(|s| s.tunnel.as_ref().map(SshTunnel::local_addr));
+
+        let tunnel = if let Some(addr) = existing_tunnel_addr {
+            effective_host = addr.ip().to_string();
+            effective_port = addr.port();
+            None
+        } else if let Some(ssh) = &config.ssh
+            && ssh.enabled
+        {
+            let ssh_secret = match ssh.secret_key_id.as_ref() {
+                Some(key_id) => self.secrets.get_secret(key_id)?,
+                None => None,
+            };
+            let host_key_prompt = self.default_host_key_prompt.lock().clone();
+            let t = SshTunnel::open(SshTunnelParams {
+                config: ssh.clone(),
+                secret: ssh_secret,
+                target_host: effective_host.clone(),
+                target_port: effective_port,
+                known_hosts_path: None,
+                host_key_prompt,
+            })
+            .await?;
+            let addr = t.local_addr();
+            effective_host = addr.ip().to_string();
+            effective_port = addr.port();
+            Some(t)
+        } else {
+            None
+        };
+
+        Ok(CliDumpEndpoint {
+            effective_host,
+            effective_port,
+            password,
+            tunnel,
         })
     }
 

@@ -77,12 +77,15 @@ pub type ModifyTableCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
 pub type IsConnectedCb = Arc<dyn Fn(DataSourceId) -> bool + Send + Sync>;
 pub type ExpandSchemaCb = Rc<dyn Fn(DataSourceConfig, String, &mut App)>;
 pub type SelectSchemasCb = Rc<dyn Fn(DataSourceConfig, &mut Window, &mut App)>;
+pub type DumpSqlCb =
+    Rc<dyn Fn(DataSourceConfig, Option<String>, Vec<String>, &mut Window, &mut App)>;
 
 /// Callback bundle wired by [`crate::WorkspaceShell`] for Explorer actions.
 #[derive(Clone, Default)]
 pub struct ExplorerCallbacks {
     pub on_refresh_ds: Option<RefreshDsCb>,
     pub on_select_schemas: Option<SelectSchemasCb>,
+    pub on_dump_sql: Option<DumpSqlCb>,
     pub on_edit_ds: Option<EditDsCb>,
     pub on_delete_ds: Option<DeleteDsCb>,
     pub on_disconnect_ds: Option<DisconnectDsCb>,
@@ -676,6 +679,7 @@ impl ExplorerPanel {
                 let on_refresh = self.callbacks.on_refresh_ds.clone();
                 let on_select_schemas = self.callbacks.on_select_schemas.clone();
                 let on_select_schemas_m = on_select_schemas.clone();
+                let on_dump_m = self.callbacks.on_dump_sql.clone();
                 let on_edit = self.callbacks.on_edit_ds.clone();
                 let on_delete = self.callbacks.on_delete_ds.clone();
                 let on_disconnect = self.callbacks.on_disconnect_ds.clone();
@@ -701,10 +705,12 @@ impl ExplorerPanel {
                     .context_menu(move |menu, _, _| {
                         let cfg_con = cfg_menu.clone();
                         let cfg_sc = cfg_menu.clone();
+                        let cfg_dump = cfg_menu.clone();
                         let cfg_ref = cfg_menu.clone();
                         let cfg_ed = cfg_menu.clone();
                         let cb_con = on_new_console.clone();
                         let cb_sc = on_select_schemas_m.clone();
+                        let cb_dump = on_dump_m.clone();
                         let cb_ref = on_refresh_m.clone();
                         let cb_ed = on_edit_m.clone();
                         let cb_disc = on_disconnect.clone();
@@ -741,6 +747,15 @@ impl ExplorerPanel {
                                     .on_click(move |_, window, cx| {
                                         if let Some(cb) = &cb_ref {
                                             cb(cfg_ref.clone(), window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Dump Database to .sql…")
+                                    .icon(Icon::empty().path("icons/file-text.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_dump {
+                                            cb(cfg_dump.clone(), None, Vec::new(), window, cx);
                                         }
                                     }),
                             )
@@ -963,6 +978,7 @@ impl ExplorerPanel {
                 let on_new_con = self.callbacks.on_new_console.clone();
                 let on_refresh = self.callbacks.on_refresh_ds.clone();
                 let on_refresh_schema = self.callbacks.on_expand_schema.clone();
+                let on_dump_schema = self.callbacks.on_dump_sql.clone();
                 let weak_self = cx.weak_entity();
 
                 h_flex()
@@ -982,13 +998,16 @@ impl ExplorerPanel {
                         let cfg_con = cfg_menu.clone();
                         let cfg_ref = cfg_menu.clone();
                         let cfg_ref_sc = cfg_menu.clone();
+                        let cfg_dump_sc = cfg_menu.clone();
                         let sc_con = sc_menu.clone();
                         let sc_ref = sc_menu.clone();
+                        let sc_dump = sc_menu.clone();
                         let sc_copy = sc_menu.clone();
                         let sc_fg = sc_menu.clone();
                         let cb_con = on_new_con.clone();
                         let cb_ref = on_refresh.clone();
                         let cb_ref_sc = on_refresh_schema.clone();
+                        let cb_dump_sc = on_dump_schema.clone();
                         let cb_fg = on_forget_m.clone();
                         let w_collapse = weak_self.clone();
                         menu.label(sc_menu.clone())
@@ -998,6 +1017,21 @@ impl ExplorerPanel {
                                     .on_click(move |_, window, cx| {
                                         if let Some(cb) = &cb_con {
                                             cb(cfg_con.clone(), Some(sc_con.clone()), window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Dump Schema to .sql…")
+                                    .icon(Icon::empty().path("icons/file-text.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &cb_dump_sc {
+                                            cb(
+                                                cfg_dump_sc.clone(),
+                                                Some(sc_dump.clone()),
+                                                Vec::new(),
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     }),
                             )
@@ -1111,6 +1145,14 @@ impl ExplorerPanel {
                 let on_select = self.callbacks.on_select_object.clone();
                 let on_gen_sel = self.callbacks.on_generate_select.clone();
                 let on_mod_tbl = self.callbacks.on_modify_table.clone();
+                let on_dump_tbl = self.callbacks.on_dump_sql.clone();
+                let parent_ds_cfg = self
+                    .data_sources
+                    .iter()
+                    .find(|(_, d)| d.id == object.data_source_id)
+                    .map(|(_, d)| d.clone());
+                let obj_schema_for_dump = object.schema_name.clone();
+                let obj_name_for_dump = object.name.clone();
                 let on_data_dbl = on_data.clone();
                 let on_data_m = on_data.clone();
                 let on_doc_m = on_doc.clone();
@@ -1144,6 +1186,10 @@ impl ExplorerPanel {
                         let cb_sel = on_gen_sel.clone();
                         let cb_doc = on_doc_m.clone();
                         let cb_mod = on_mod_tbl.clone();
+                        let cb_dump = on_dump_tbl.clone();
+                        let ds_dump = parent_ds_cfg.clone();
+                        let sc_dump = obj_schema_for_dump.clone();
+                        let tbl_dump = obj_name_for_dump.clone();
                         let name_copy = obj_name_copy.clone();
                         let qname_copy = qualified_name.clone();
                         menu.label(qualified_name.clone())
@@ -1195,15 +1241,34 @@ impl ExplorerPanel {
                                     }),
                             )
                             .when(is_table, |m| {
-                                m.separator().item(
-                                    PopupMenuItem::new("Modify Table / DDL…")
-                                        .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(cb) = &cb_mod {
-                                                cb(oid, window, cx);
-                                            }
-                                        }),
-                                )
+                                m.separator()
+                                    .item(
+                                        PopupMenuItem::new("Dump Table to .sql…")
+                                            .icon(Icon::empty().path("icons/file-text.svg"))
+                                            .disabled(ds_dump.is_none())
+                                            .on_click(move |_, window, cx| {
+                                                if let (Some(cb), Some(ds)) = (&cb_dump, &ds_dump) {
+                                                    cb(
+                                                        ds.clone(),
+                                                        Some(sc_dump.clone()),
+                                                        vec![tbl_dump.clone()],
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Modify Table / DDL…")
+                                            .icon(
+                                                Icon::empty().path("icons/sliders-horizontal.svg"),
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &cb_mod {
+                                                    cb(oid, window, cx);
+                                                }
+                                            }),
+                                    )
                             })
                     })
                     .child(Icon::empty().path(icon_path).xsmall().text_color(muted))

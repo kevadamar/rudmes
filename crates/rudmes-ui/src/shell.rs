@@ -3,16 +3,17 @@
 //! Cmd+O, Quick Documentation, Safety Modals, and Graceful Shutdown (`Cmd+Q`).
 
 use crate::actions::{
-    AiInlinePrompt, AttachFolder, CancelQuery, ColumnsList, CommitChanges, ExecuteQuery, FormatSql,
-    GotoDatabaseObject, ImportDataGrip, NewConnection, NewSqlConsole, OpenCommandPalette, OpenFile,
-    OpenHistory, OpenNotebook, OpenSettings, QuickDoc, QuitApp, ReclaimMemory, RefreshCatalog,
-    RollbackChanges, RunScript, SHORTCUT_AI_PROMPT, SHORTCUT_BOTTOM_DOCK, SHORTCUT_COMMAND_PALETTE,
-    SHORTCUT_GOTO_OBJECT, SHORTCUT_LEFT_DOCK, SHORTCUT_NEW_CONNECTION, SHORTCUT_NEW_CONSOLE,
-    SHORTCUT_RIGHT_DOCK, SHORTCUT_SETTINGS, SHORTCUT_TOGGLE_THEME, SHORTCUT_ZOOM_RESET,
-    ScrollFromEditor, SelectInDatabaseView, ShowExplainPanel, ShowHistoryPanel, ShowOutputPanel,
-    ShowProblemsPanel, ShowResultsPanel, ShowServicesPanel, ToggleBookmark, ToggleBottomDock,
-    ToggleLeftDock, ToggleMemoryHud, ToggleRightDock, ToggleTheme, ToggleTxMode, TryDemoDb, ZoomIn,
-    ZoomOut, ZoomReset, tooltip_with_shortcut,
+    AiInlinePrompt, AttachFolder, CancelQuery, ColumnsList, CommitChanges, DumpDatabase,
+    ExecuteQuery, FormatSql, GotoDatabaseObject, ImportDataGrip, NewConnection, NewSqlConsole,
+    OpenCommandPalette, OpenFile, OpenHistory, OpenNotebook, OpenSettings, QuickDoc, QuitApp,
+    ReclaimMemory, RefreshCatalog, RollbackChanges, RunScript, SHORTCUT_AI_PROMPT,
+    SHORTCUT_BOTTOM_DOCK, SHORTCUT_COMMAND_PALETTE, SHORTCUT_GOTO_OBJECT, SHORTCUT_LEFT_DOCK,
+    SHORTCUT_NEW_CONNECTION, SHORTCUT_NEW_CONSOLE, SHORTCUT_RIGHT_DOCK, SHORTCUT_SETTINGS,
+    SHORTCUT_TOGGLE_THEME, SHORTCUT_ZOOM_RESET, ScrollFromEditor, SelectInDatabaseView,
+    ShowExplainPanel, ShowHistoryPanel, ShowOutputPanel, ShowProblemsPanel, ShowResultsPanel,
+    ShowServicesPanel, ToggleBookmark, ToggleBottomDock, ToggleLeftDock, ToggleMemoryHud,
+    ToggleRightDock, ToggleTheme, ToggleTxMode, TryDemoDb, ZoomIn, ZoomOut, ZoomReset,
+    tooltip_with_shortcut,
 };
 use crate::ai_overlay::open_ai_prompt_dialog;
 use crate::changes_panel::DatabaseChangesPanel;
@@ -20,6 +21,7 @@ use crate::connection_dialog::{
     ConnectionDialogCallbacks, ConnectionTestResult, SaveDataSourceRequest, open_connection_dialog,
 };
 use crate::data_grid::{DataGridCallbacks, DataGridPanel, GridSource};
+use crate::dump_dialog::{CancelDumpCb, OpenSqlFileCb, StartDumpCb, open_dump_sql_dialog};
 use crate::explorer::{ExplorerCallbacks, ExplorerPanel};
 use crate::goto_object::open_goto_object_dialog;
 use crate::grid_dialogs::open_local_file_dialog;
@@ -62,13 +64,14 @@ use gpui_component::dock::{
 };
 use gpui_component::status_bar::StatusBar;
 use gpui_component::theme::{ActiveTheme as _, ThemeMode};
-use gpui_component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use parking_lot::RwLock;
 use rudmes_core::{
     ColumnMeta, DataSourceConfig, DataSourceId, DialectId, ErrorLocation, SecretString, SqlValue,
     quote_ident,
 };
 use rudmes_grid::{ChunkedColumnStore, DEFAULT_MAX_ROW_CAP, DataQuerySpec, load_local_file};
+use rudmes_io::{DumpProgress, SqlDumpOptions};
 use rudmes_sql::{bind_parameters, extract_parameters, split_statements};
 use rudmes_storage::{CatalogStore, DataSourceScope, DataSourceStore, HistoryStore, StateStore};
 use std::collections::HashMap;
@@ -155,6 +158,15 @@ pub type SessionActionHook =
     Arc<dyn Fn(DataSourceId, Box<dyn FnOnce(Result<(), String>, &mut App) + 'static>, &mut App)>;
 pub type ForceStopHook =
     Arc<dyn Fn(DataSourceId, Box<dyn FnOnce(Result<bool, String>, &mut App) + 'static>, &mut App)>;
+pub type DumpDatabaseHook = Arc<
+    dyn Fn(
+        DataSourceConfig,
+        SqlDumpOptions,
+        Box<dyn FnMut(DumpProgress, &mut App) + 'static>,
+        &mut App,
+    ),
+>;
+pub type CancelDumpHook = Arc<dyn Fn(DataSourceId, &mut App)>;
 pub type TxHook = Arc<
     dyn Fn(DataSourceConfig, Box<dyn FnOnce(Result<(), String>, &mut App) + 'static>, &mut App),
 >;
@@ -213,6 +225,8 @@ pub struct ShellHooks {
     pub explain_sql: Option<ExplainSqlHook>,
     pub cancel_query: Option<SessionActionHook>,
     pub force_stop_query: Option<ForceStopHook>,
+    pub dump_database: Option<DumpDatabaseHook>,
+    pub cancel_dump: Option<CancelDumpHook>,
     pub begin_tx: Option<TxHook>,
     pub commit_tx: Option<SessionActionHook>,
     pub rollback_tx: Option<SessionActionHook>,
@@ -265,6 +279,8 @@ impl Default for ShellHooks {
             explain_sql: None,
             cancel_query: None,
             force_stop_query: None,
+            dump_database: None,
+            cancel_dump: None,
             begin_tx: None,
             commit_tx: None,
             rollback_tx: None,
@@ -381,6 +397,17 @@ impl WorkspaceShell {
                     window.defer(cx, move |window, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             this.open_schema_picker(cfg, window, cx);
+                        });
+                    });
+                }
+            })),
+            on_dump_sql: Some(Rc::new({
+                let weak = weak_shell.clone();
+                move |cfg, schema_opt, tables, window, cx| {
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_dump_dialog_for(cfg, schema_opt, tables, window, cx);
                         });
                     });
                 }
@@ -1508,6 +1535,142 @@ impl WorkspaceShell {
             let ds = self.default_datasource();
             let _ = self.open_console_tab(None, "console.sql".into(), sql, ds, None, window, cx);
         }
+    }
+
+    fn open_dump_dialog_for(
+        &mut self,
+        cfg: DataSourceConfig,
+        initial_schema: Option<String>,
+        initial_tables: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let catalog = self.hooks.catalog_store.clone();
+        let dump_hook = self.hooks.dump_database.clone();
+        let cancel_hook = self.hooks.cancel_dump.clone();
+        let weak_start = cx.weak_entity();
+        let on_start: Option<StartDumpCb> = dump_hook.map(|hook| {
+            let cb: StartDumpCb = Rc::new(move |ds_cfg, opts, mut on_progress, cx| {
+                let ds_name = ds_cfg.name.clone();
+                let engine_label = opts.engine.label();
+                let out_display = opts.output_path.display().to_string();
+                let _ = weak_start.update(cx, |this, cx| {
+                    this.push_log(
+                        OutputLevel::Info,
+                        format!("Starting {engine_label} SQL dump for '{ds_name}' → {out_display}"),
+                    );
+                    this.set_notice(format!("Dumping '{ds_name}' to .sql…"), cx);
+                });
+                let weak_done = weak_start.clone();
+                hook(
+                    ds_cfg,
+                    opts,
+                    Box::new(move |prog, cx| {
+                        if prog.done {
+                            let _ = weak_done.update(cx, |this, cx| {
+                                if prog.cancelled {
+                                    this.push_log(
+                                        OutputLevel::Warn,
+                                        format!("SQL dump cancelled for '{ds_name}'"),
+                                    );
+                                    this.set_notice(
+                                        format!("SQL dump cancelled for '{ds_name}'"),
+                                        cx,
+                                    );
+                                } else if let Some(err) = &prog.error {
+                                    this.push_log(
+                                        OutputLevel::Error,
+                                        format!("SQL dump failed for '{ds_name}': {err}"),
+                                    );
+                                    this.set_notice(format!("Dump failed: {err}"), cx);
+                                } else {
+                                    let kb = prog.bytes_written as f64 / 1024.0;
+                                    let msg = format!(
+                                        "Dumped '{ds_name}' ({} rows, {kb:.1} KB) → {}",
+                                        prog.rows_written,
+                                        prog.output_path.display()
+                                    );
+                                    this.push_log(OutputLevel::Info, msg.clone());
+                                    this.set_notice(msg, cx);
+                                }
+                            });
+                        }
+                        on_progress(prog, cx);
+                    }),
+                    cx,
+                );
+            });
+            cb
+        });
+        let on_cancel: Option<CancelDumpCb> = cancel_hook.map(|hook| {
+            let cb: CancelDumpCb = Rc::new(move |ds_id, cx| {
+                hook(ds_id, cx);
+            });
+            cb
+        });
+        let weak_open = cx.weak_entity();
+        let on_open_sql: Option<OpenSqlFileCb> = Some(Rc::new(move |path, ds_cfg, window, cx| {
+            let weak = weak_open.clone();
+            window.defer(cx, move |window, cx| {
+                window.close_dialog(cx);
+                let _ = weak.update(cx, |this, cx| {
+                    const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+                    let total_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let content_res = std::fs::File::open(&path).and_then(|file| {
+                        use std::io::Read as _;
+                        let mut buf = Vec::new();
+                        file.take(MAX_PREVIEW_BYTES).read_to_end(&mut buf)?;
+                        let mut text = String::from_utf8_lossy(&buf).into_owned();
+                        if total_size > MAX_PREVIEW_BYTES {
+                            text.push_str(&format!(
+                                "\n\n-- [Preview truncated at 512 KiB of {:.1} MiB — full dump saved at {}]\n",
+                                total_size as f64 / (1024.0 * 1024.0),
+                                path.display()
+                            ));
+                        }
+                        Ok(text)
+                    });
+                    match content_res {
+                        Ok(text) => {
+                            let title = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("dump.sql")
+                                .to_string();
+                            let path_str = path.to_string_lossy().into_owned();
+                            let _ = this.open_console_tab(
+                                None,
+                                title.clone(),
+                                text,
+                                Some(ds_cfg),
+                                Some(path_str),
+                                window,
+                                cx,
+                            );
+                            this.set_notice(format!("Opened {title}"), cx);
+                        }
+                        Err(err) => {
+                            this.push_log(
+                                OutputLevel::Error,
+                                format!("Failed to open dump {}: {err}", path.display()),
+                            );
+                            this.set_notice(format!("Failed to open dump: {err}"), cx);
+                        }
+                    }
+                });
+            });
+        }));
+        open_dump_sql_dialog(
+            cfg,
+            initial_schema,
+            initial_tables,
+            catalog,
+            on_start,
+            on_cancel,
+            on_open_sql,
+            window,
+            cx,
+        );
     }
 
     fn open_schema_picker(
@@ -3579,6 +3742,17 @@ impl Render for WorkspaceShell {
                     this.trigger_refresh(cfg, cx);
                 } else {
                     this.set_notice("No data sources configured yet", cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DumpDatabase, window, cx| {
+                let target = this
+                    .active_or_last_console()
+                    .and_then(|c| c.read(cx).data_source().cloned())
+                    .or_else(|| this.default_datasource());
+                if let Some(cfg) = target {
+                    this.open_dump_dialog_for(cfg, None, Vec::new(), window, cx);
+                } else {
+                    this.set_notice("Connect or add a Data Source before dumping to .sql", cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenHistory, window, cx| {

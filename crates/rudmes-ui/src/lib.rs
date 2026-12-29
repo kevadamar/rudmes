@@ -9,6 +9,7 @@ pub mod ai_overlay;
 pub mod changes_panel;
 pub mod connection_dialog;
 pub mod data_grid;
+pub mod dump_dialog;
 pub mod explorer;
 pub mod goto_object;
 pub mod grid_dialogs;
@@ -31,13 +32,14 @@ pub mod sync;
 pub mod theme;
 
 pub use actions::{
-    AiInlinePrompt, AttachFolder, CancelQuery, ColumnsList, CommitChanges, ExecuteQuery, FormatSql,
-    GotoDatabaseObject, ImportDataGrip, NewConnection, NewSqlConsole, OpenCommandPalette, OpenFile,
-    OpenHistory, OpenNotebook, OpenSettings, QuickDoc, QuitApp, ReclaimMemory, RefreshCatalog,
-    RollbackChanges, RunScript, ScrollFromEditor, SelectInDatabaseView, ShowExplainPanel,
-    ShowHistoryPanel, ShowOutputPanel, ShowProblemsPanel, ShowResultsPanel, ShowServicesPanel,
-    ToggleBookmark, ToggleBottomDock, ToggleLeftDock, ToggleMemoryHud, ToggleRightDock,
-    ToggleTheme, ToggleTxMode, TryDemoDb, ZoomIn, ZoomOut, ZoomReset, default_key_bindings,
+    AiInlinePrompt, AttachFolder, CancelQuery, ColumnsList, CommitChanges, DumpDatabase,
+    ExecuteQuery, FormatSql, GotoDatabaseObject, ImportDataGrip, NewConnection, NewSqlConsole,
+    OpenCommandPalette, OpenFile, OpenHistory, OpenNotebook, OpenSettings, QuickDoc, QuitApp,
+    ReclaimMemory, RefreshCatalog, RollbackChanges, RunScript, ScrollFromEditor,
+    SelectInDatabaseView, ShowExplainPanel, ShowHistoryPanel, ShowOutputPanel, ShowProblemsPanel,
+    ShowResultsPanel, ShowServicesPanel, ToggleBookmark, ToggleBottomDock, ToggleLeftDock,
+    ToggleMemoryHud, ToggleRightDock, ToggleTheme, ToggleTxMode, TryDemoDb, ZoomIn, ZoomOut,
+    ZoomReset, default_key_bindings,
 };
 pub use ai_overlay::{GhostTextState, open_ai_prompt_dialog};
 pub use changes_panel::{ChangeKind, DatabaseChangesPanel, StagedDdlChange};
@@ -52,8 +54,8 @@ pub use settings_dialog::{
     CopilotAuthUiState, CopilotDeviceCodeInfo, SettingsTab, open_settings_dialog,
 };
 pub use shell::{
-    AiPromptHook, ForceStopHook, QueryRunOutcome, RefreshResult, SaveAiSettingsHook, ShellHooks,
-    TelemetrySnapshot, WorkspaceShell,
+    AiPromptHook, CancelDumpHook, DumpDatabaseHook, ForceStopHook, QueryRunOutcome, RefreshResult,
+    SaveAiSettingsHook, ShellHooks, TelemetrySnapshot, WorkspaceShell,
 };
 pub use sql_console::{InlineCompletionHook, InlineCompletionRequest};
 pub use sync::identifier_at_offset;
