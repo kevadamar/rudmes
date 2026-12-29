@@ -275,7 +275,7 @@ impl Render for SchemaPickerView {
                             .text_xs()
                             .font_features(tabular_nums())
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.primary)
+                            .text_color(theme.link)
                             .child(format!("{selected_count} of {total} selected")),
                     ),
             )

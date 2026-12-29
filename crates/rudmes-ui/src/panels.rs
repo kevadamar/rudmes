@@ -1381,7 +1381,7 @@ impl Render for StructurePanel {
                             cb(line, 1, w, cx);
                         }
                     })
-                    .child(div().text_xs().text_color(theme.primary).child(item.kind))
+                    .child(div().text_xs().text_color(theme.link).child(item.kind))
                     .child(
                         div()
                             .flex_1()

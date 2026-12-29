@@ -355,14 +355,20 @@ impl SqlConsolePanel {
                         secondary: true,
                         shift,
                     } => {
-                        // `gpui-component`'s Input consumes `cmd-enter` (secondary Enter) in its
-                        // own key context; defer execution outside `InputBaseState::enter`'s
-                        // mutable borrow to guarantee zero GPUI re-entrancy panics.
-                        let run_script = *shift;
+                        // `gpui-component`'s Input consumes `cmd-enter` / `ctrl-enter` in its own
+                        // key context; defer outside `InputBaseState::enter`'s mutable borrow to
+                        // guarantee zero GPUI re-entrancy panics.
+                        // `Cmd+Shift+Enter` / `Ctrl+Shift+Enter` triggers DataGrip-style formatting
+                        // (formatting only the active selection when highlighted).
+                        let do_format = *shift;
                         let weak = cx.weak_entity();
                         window.defer(cx, move |window, cx| {
                             let _ = weak.update(cx, |this, cx| {
-                                this.trigger_run(run_script, window, cx);
+                                if do_format {
+                                    this.format_buffer(window, cx);
+                                } else {
+                                    this.trigger_run(false, window, cx);
+                                }
                             });
                         });
                     }
@@ -597,14 +603,37 @@ impl SqlConsolePanel {
         cx.notify();
     }
 
-    /// Formats the active SQL buffer in-place (`Cmd+Alt+L`, `P4-11`).
-    pub fn format_buffer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Formats the selected SQL in-place if a non-empty selection is active, otherwise formats
+    /// the entire buffer (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter` / `Cmd+Alt+L`, `P4-11`).
+    /// Returns `true` when only the active selection was formatted.
+    pub fn format_buffer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let selected = self.editor.read(cx).selected_text().to_string();
+        if !selected.trim().is_empty() {
+            let lead_len = selected.len() - selected.trim_start().len();
+            let trail_start = selected.trim_end().len();
+            let core = selected.trim();
+            let formatted_core =
+                rudmes_sql::format_sql(core, &rudmes_sql::FormatOptions::default());
+            let replacement = format!(
+                "{}{formatted_core}{}",
+                &selected[..lead_len],
+                &selected[trail_start..]
+            );
+            self.editor.update(cx, |ed, cx| {
+                ed.replace(replacement, window, cx);
+            });
+            let full = self.editor.read(cx).value().to_string();
+            self.schedule_draft_save(full, cx);
+            cx.notify();
+            return true;
+        }
         let raw = self.editor.read(cx).value().to_string();
         if raw.trim().is_empty() {
-            return;
+            return false;
         }
         let formatted = rudmes_sql::format_sql(&raw, &rudmes_sql::FormatOptions::default());
         self.set_sql_text(formatted, window, cx);
+        false
     }
 
     /// Returns the caret byte offset inside the active Rope buffer.
@@ -1163,6 +1192,22 @@ impl Render for SqlConsolePanel {
             .bg(theme.background)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
+                // `Cmd+Shift+Enter` / `Ctrl+Shift+Enter` → DataGrip-style format selection (or buffer),
+                // intercepted before `Input`'s `shift-enter` binding can insert a newline.
+                if ks.key == "enter"
+                    && ks.modifiers.shift
+                    && (ks.modifiers.platform || ks.modifiers.control)
+                    && !ks.modifiers.alt
+                {
+                    cx.stop_propagation();
+                    let weak = cx.weak_entity();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.format_buffer(window, cx);
+                        });
+                    });
+                    return;
+                }
                 if ks.key == "tab"
                     && !ks.modifiers.shift
                     && !ks.modifiers.control
@@ -1256,8 +1301,8 @@ impl Render for SqlConsolePanel {
                     .px_2p5()
                     .py_1p5()
                     .gap_1p5()
-                    .border_b_2()
-                    .border_color(brutal_ink(is_dark))
+                    .border_b_1()
+                    .border_color(theme.border)
                     .bg(theme.tab_bar)
                     .items_center()
                     .child(
@@ -1278,10 +1323,8 @@ impl Render for SqlConsolePanel {
                         Button::new(SharedString::from(format!("con-script-{}", self.tab_id)))
                             .outline()
                             .xsmall()
-                            .border_1()
-                            .border_color(brutal_ink(is_dark))
                             .label(script_label)
-                            .tooltip("Execute entire SQL script sequentially (⌘⇧↩)")
+                            .tooltip("Execute entire SQL script sequentially (⌘⌥↩)")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.trigger_run(true, window, cx);
                             })),
@@ -1429,7 +1472,7 @@ impl Render for SqlConsolePanel {
                             .ghost()
                             .xsmall()
                             .label("Format")
-                            .tooltip("Format SQL (⌘⌥L)")
+                            .tooltip("Format SQL / Selection (⌘⇧↩ or ⌘⌥L)")
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.format_buffer(w, cx);
                             })),
@@ -1705,7 +1748,7 @@ impl Render for SqlConsolePanel {
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.primary)
+                                .text_color(theme.link)
                                 .child(format!("AI ({provider}):")),
                         )
                         .child(

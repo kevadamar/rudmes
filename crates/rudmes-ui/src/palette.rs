@@ -141,9 +141,9 @@ pub fn open_command_palette(window: &mut Window, cx: &mut App) {
                     )
                     .item(
                         CommandItem::new()
-                            .label("Format SQL")
+                            .label("Format SQL / Selection")
                             .icon(Icon::empty().path("icons/file-text.svg"))
-                            .keywords(["prettify", "reformat", "indent"])
+                            .keywords(["prettify", "reformat", "indent", "selection"])
                             .action(Box::new(FormatSql)),
                     )
                     .item(
@@ -221,14 +221,14 @@ pub fn open_command_palette(window: &mut Window, cx: &mut App) {
                     .item(
                         CommandItem::new()
                             .label("Zoom In (⌘+)")
-                            .icon(Icon::empty().path("icons/zoom-in.svg"))
+                            .icon(Icon::empty().path("icons/plus.svg"))
                             .keywords(["zoom", "scale", "larger", "font"])
                             .action(Box::new(ZoomIn)),
                     )
                     .item(
                         CommandItem::new()
                             .label("Zoom Out (⌘-)")
-                            .icon(Icon::empty().path("icons/zoom-out.svg"))
+                            .icon(Icon::empty().path("icons/minus.svg"))
                             .keywords(["zoom", "scale", "smaller", "font"])
                             .action(Box::new(ZoomOut)),
                     )
@@ -242,7 +242,7 @@ pub fn open_command_palette(window: &mut Window, cx: &mut App) {
                     .item(
                         CommandItem::new()
                             .label("Settings: Appearance, AI & Copilot (⌘,)")
-                            .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                            .icon(Icon::empty().path("icons/settings.svg"))
                             .keywords([
                                 "settings", "copilot", "ai", "byok", "ollama", "openai", "theme",
                             ])

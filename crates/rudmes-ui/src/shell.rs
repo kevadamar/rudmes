@@ -3315,8 +3315,6 @@ impl WorkspaceShell {
                             Button::new("tb-new-console")
                                 .outline()
                                 .xsmall()
-                                .border_1()
-                                .border_color(ink)
                                 .icon(Icon::empty().path("icons/square-terminal.svg"))
                                 .label("SQL")
                                 .tooltip(tooltip_with_shortcut(
@@ -3331,8 +3329,6 @@ impl WorkspaceShell {
                             Button::new("tb-goto-obj")
                                 .outline()
                                 .xsmall()
-                                .border_1()
-                                .border_color(ink)
                                 .icon(Icon::empty().path("icons/search.svg"))
                                 .label("Find")
                                 .tooltip(tooltip_with_shortcut(
@@ -3347,8 +3343,6 @@ impl WorkspaceShell {
                             Button::new("tb-palette")
                                 .outline()
                                 .xsmall()
-                                .border_1()
-                                .border_color(ink)
                                 .icon(Icon::empty().path("icons/settings-2.svg"))
                                 .label("Commands")
                                 .tooltip(tooltip_with_shortcut(
@@ -3420,8 +3414,6 @@ impl WorkspaceShell {
                             Button::new("tb-ai")
                                 .outline()
                                 .xsmall()
-                                .border_1()
-                                .border_color(ink)
                                 .icon(Icon::empty().path("icons/bot.svg"))
                                 .label("AI")
                                 .tooltip(tooltip_with_shortcut(
@@ -3444,9 +3436,7 @@ impl WorkspaceShell {
                             Button::new("tb-settings")
                                 .outline()
                                 .xsmall()
-                                .border_1()
-                                .border_color(ink)
-                                .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                                .icon(Icon::empty().path("icons/settings.svg"))
                                 .label("Settings")
                                 .tooltip(tooltip_with_shortcut(
                                     "Settings (Theme, Zoom, AI & Copilot)",
@@ -3460,8 +3450,6 @@ impl WorkspaceShell {
                             Button::new("tb-theme")
                                 .outline()
                                 .xsmall()
-                                .border_1()
-                                .border_color(ink)
                                 .icon(Icon::empty().path(theme_icon))
                                 .label(theme_label)
                                 .tooltip(tooltip_with_shortcut(
@@ -3953,8 +3941,15 @@ impl Render for WorkspaceShell {
             }))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
                 if let Some(con) = this.active_or_last_console() {
-                    con.update(cx, |c, cx| c.format_buffer(window, cx));
-                    this.set_notice("Formatted SQL buffer", cx);
+                    let only_sel = con.update(cx, |c, cx| c.format_buffer(window, cx));
+                    this.set_notice(
+                        if only_sel {
+                            "Formatted selected SQL"
+                        } else {
+                            "Formatted SQL buffer"
+                        },
+                        cx,
+                    );
                 }
             }))
             .on_action(cx.listener(|this, _: &ScrollFromEditor, window, cx| {

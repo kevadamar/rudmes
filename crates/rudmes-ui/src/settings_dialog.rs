@@ -429,7 +429,7 @@ pub fn open_settings_dialog(
                                         .xsmall()
                                         .border_1()
                                         .border_color(ink)
-                                        .icon(Icon::empty().path("icons/zoom-out.svg"))
+                                        .icon(Icon::empty().path("icons/minus.svg"))
                                         .label("Zoom Out (⌘-)")
                                         .on_click(|_, window, cx| {
                                             window.dispatch_action(Box::new(ZoomOut), cx);
@@ -456,7 +456,7 @@ pub fn open_settings_dialog(
                                         .xsmall()
                                         .border_1()
                                         .border_color(ink)
-                                        .icon(Icon::empty().path("icons/zoom-in.svg"))
+                                        .icon(Icon::empty().path("icons/plus.svg"))
                                         .label("Zoom In (⌘+)")
                                         .on_click(|_, window, cx| {
                                             window.dispatch_action(Box::new(ZoomIn), cx);
