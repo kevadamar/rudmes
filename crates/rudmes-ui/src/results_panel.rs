@@ -18,11 +18,24 @@ use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::scroll::{ScrollableMask, Scrollbar};
 use gpui_component::theme::ActiveTheme as _;
 use gpui_component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
-use rudmes_core::{ColumnMeta, DataSourceConfig, DialectId, ErrorLocation, SqlValue};
+use rudmes_core::{ColumnMeta, DataSourceConfig, DataSourceId, DialectId, ErrorLocation, SqlValue};
 use rudmes_grid::ChunkedColumnStore;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Live execution metadata shown inside [`ResultsPanel`] while a SQL query is running.
+#[derive(Debug, Clone)]
+pub struct ExecutingQueryState {
+    pub ds_id: DataSourceId,
+    pub ds_name: String,
+    pub sql_preview: String,
+    pub started_at: Instant,
+    pub timeout_secs: u64,
+    pub stmt_index: usize,
+    pub stmt_total: usize,
+    pub cancelling: bool,
+}
 
 /// One executed result set tab payload passed into [`ResultsPanel`].
 #[derive(Debug, Clone)]
@@ -41,6 +54,8 @@ pub struct ResultTab {
     pub fetch_ms: f64,
     pub error: Option<String>,
     pub error_location: Option<ErrorLocation>,
+    pub timed_out: bool,
+    pub timed_out_secs: Option<u64>,
     pub source_tab_id: Option<String>,
 }
 
@@ -62,6 +77,8 @@ struct StoredResultTab {
     fetch_ms: f64,
     error: Option<String>,
     error_location: Option<ErrorLocation>,
+    timed_out: bool,
+    timed_out_secs: Option<u64>,
     source_tab_id: Option<String>,
 }
 
@@ -84,6 +101,8 @@ impl StoredResultTab {
             fetch_ms: tab.fetch_ms,
             error: tab.error,
             error_location: tab.error_location,
+            timed_out: tab.timed_out,
+            timed_out_secs: tab.timed_out_secs,
             source_tab_id: tab.source_tab_id,
         }
     }
@@ -145,6 +164,9 @@ impl CellSelection {
 pub type JumpToErrorCb = Rc<dyn Fn(Option<String>, u32, u32, String, &mut Window, &mut App)>;
 pub type RefreshResultTabCb =
     Rc<dyn Fn(u64, String, Option<DataSourceConfig>, Vec<SqlValue>, &mut Window, &mut App)>;
+pub type StopQueryCb = Rc<dyn Fn(DataSourceId, &mut App)>;
+pub type RetryLongerCb =
+    Rc<dyn Fn(u64, String, Option<DataSourceConfig>, Vec<SqlValue>, u64, &mut Window, &mut App)>;
 
 /// Dockable bottom drawer panel displaying streaming result sets cleanly.
 pub struct ResultsPanel {
@@ -152,6 +174,8 @@ pub struct ResultsPanel {
     tabs: Vec<StoredResultTab>,
     active_ix: usize,
     next_id: u64,
+    executing: Option<ExecutingQueryState>,
+    exec_timer_task: Option<gpui::Task<()>>,
     selection: Option<CellSelection>,
     copy_feedback: Option<String>,
     copy_feedback_task: Option<gpui::Task<()>>,
@@ -160,6 +184,9 @@ pub struct ResultsPanel {
     tabs_scroll_handle: ScrollHandle,
     on_jump_error: Option<JumpToErrorCb>,
     on_refresh_tab: Option<RefreshResultTabCb>,
+    on_stop_query: Option<StopQueryCb>,
+    on_force_stop_query: Option<StopQueryCb>,
+    on_retry_longer: Option<RetryLongerCb>,
 }
 
 impl std::fmt::Debug for ResultsPanel {
@@ -183,6 +210,8 @@ impl ResultsPanel {
             tabs: Vec::new(),
             active_ix: 0,
             next_id: 1,
+            executing: None,
+            exec_timer_task: None,
             selection: None,
             copy_feedback: None,
             copy_feedback_task: None,
@@ -191,6 +220,67 @@ impl ResultsPanel {
             tabs_scroll_handle: ScrollHandle::new(),
             on_jump_error,
             on_refresh_tab,
+            on_stop_query: None,
+            on_force_stop_query: None,
+            on_retry_longer: None,
+        }
+    }
+
+    /// Wires Stop, Force Stop, and Retry-with-longer-timeout callbacks from [`crate::WorkspaceShell`].
+    pub fn set_execution_callbacks(
+        &mut self,
+        on_stop: Option<StopQueryCb>,
+        on_force_stop: Option<StopQueryCb>,
+        on_retry_longer: Option<RetryLongerCb>,
+    ) {
+        self.on_stop_query = on_stop;
+        self.on_force_stop_query = on_force_stop;
+        self.on_retry_longer = on_retry_longer;
+    }
+
+    /// Shows the live Executing banner & progress bar inside Results (`0%` idle CPU when stopped).
+    pub fn set_executing(&mut self, state: ExecutingQueryState, cx: &mut Context<Self>) {
+        self.executing = Some(state);
+        if self.exec_timer_task.is_none() {
+            self.exec_timer_task = Some(cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                    let keep = weak
+                        .update(cx, |this, cx| {
+                            if this.executing.is_some() {
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    /// Marks the active executing banner as cancelling (escalating button to `Force Stop`).
+    pub fn mark_executing_cancelling(&mut self, ds_id: DataSourceId, cx: &mut Context<Self>) {
+        if let Some(exec) = &mut self.executing
+            && exec.ds_id == ds_id
+        {
+            exec.cancelling = true;
+            cx.notify();
+        }
+    }
+
+    /// Clears the live Executing banner and stops the 200ms timer (`0%` idle CPU).
+    pub fn clear_executing(&mut self, cx: &mut Context<Self>) {
+        if self.executing.take().is_some() {
+            self.exec_timer_task = None;
+            cx.notify();
         }
     }
 
@@ -214,6 +304,8 @@ impl ResultsPanel {
         fetch_ms: f64,
         error: Option<String>,
         error_location: Option<ErrorLocation>,
+        timed_out: bool,
+        timed_out_secs: Option<u64>,
         done: bool,
         cx: &mut Context<Self>,
     ) {
@@ -227,6 +319,8 @@ impl ResultsPanel {
             tab.fetch_ms = fetch_ms;
             tab.error = error;
             tab.error_location = error_location;
+            tab.timed_out = timed_out;
+            tab.timed_out_secs = timed_out_secs;
             tab.refreshing = !done;
             if pos == self.active_ix {
                 self.selection = None;
@@ -779,7 +873,172 @@ impl Render for ResultsPanel {
         let tint = brutal_tint(is_dark);
         let mono = theme.mono_font_family.clone();
 
+        let executing_banner = self.executing.as_ref().map(|exec| {
+            let elapsed = exec.started_at.elapsed().as_secs_f64();
+            let timeout = exec.timeout_secs;
+            let near_limit = timeout > 0 && elapsed >= (timeout as f64) * 0.75;
+            let pct = if timeout > 0 {
+                (elapsed / (timeout as f64)).clamp(0.03, 1.0) as f32
+            } else {
+                0.35
+            };
+            let accent = if exec.cancelling {
+                theme.danger
+            } else if near_limit {
+                theme.warning
+            } else {
+                theme.primary
+            };
+            let ds_id = exec.ds_id;
+            let is_cancelling = exec.cancelling;
+            let on_stop = self.on_stop_query.clone();
+            let on_force = self.on_force_stop_query.clone();
+            let stmt_part = if exec.stmt_total > 1 {
+                format!("statement {}/{} • ", exec.stmt_index + 1, exec.stmt_total)
+            } else {
+                String::new()
+            };
+            let time_part = if timeout > 0 {
+                format!("{elapsed:.1}s / {timeout}s")
+            } else {
+                format!("{elapsed:.1}s")
+            };
+            let sql_one_line: String = exec
+                .sql_preview
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let sql_short = if sql_one_line.len() > 110 {
+                let mut cut = 110;
+                while cut > 0 && !sql_one_line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                format!("{}…", &sql_one_line[..cut])
+            } else {
+                sql_one_line
+            };
+
+            v_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_1p5()
+                .border_b_2()
+                .border_color(accent)
+                .bg(theme.background)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(accent),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme.foreground)
+                                .child(if is_cancelling {
+                                    format!("Cancelling query on {}…", exec.ds_name)
+                                } else {
+                                    format!("Executing {stmt_part}on {}…", exec.ds_name)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(3.0))
+                                .bg(theme.muted)
+                                .font_family(mono.clone())
+                                .font_features(tabular_nums())
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(accent)
+                                .child(time_part),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(sql_short),
+                        )
+                        .child(
+                            Button::new("res-exec-stop")
+                                .danger()
+                                .xsmall()
+                                .border_2()
+                                .border_color(ink)
+                                .shadow(brutal_shadow(is_dark, 1.5))
+                                .icon(Icon::empty().path("icons/square.svg"))
+                                .label(if is_cancelling {
+                                    "Force Stop"
+                                } else {
+                                    "Stop (⌘F2)"
+                                })
+                                .tooltip(if is_cancelling {
+                                    "Force-kill DB session & close stuck socket immediately"
+                                } else {
+                                    "Stop running query cleanly (click again to Force Stop)"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_cancelling {
+                                        if let Some(cb) = &on_force {
+                                            cb(ds_id, cx);
+                                        }
+                                    } else {
+                                        this.mark_executing_cancelling(ds_id, cx);
+                                        if let Some(cb) = &on_stop {
+                                            cb(ds_id, cx);
+                                        }
+                                    }
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(theme.muted)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(pct))
+                                .rounded_full()
+                                .bg(accent),
+                        ),
+                )
+        });
+
         let Some(active) = self.tabs.get(self.active_ix) else {
+            if let Some(banner) = executing_banner {
+                return v_flex()
+                    .size_full()
+                    .bg(theme.sidebar)
+                    .child(banner)
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Waiting for first result batch from database server…"),
+                    )
+                    .into_any_element();
+            }
             return v_flex()
                 .size_full()
                 .bg(theme.sidebar)
@@ -834,6 +1093,11 @@ impl Render for ResultsPanel {
         let can_export = active.error.is_none() && !active.columns.is_empty();
         let active_error = active.error.clone();
         let active_error_loc = active.error_location;
+        let active_timed_out = active.timed_out;
+        let active_timed_out_secs = active.timed_out_secs;
+        let active_sql_for_retry = active.sql_preview.clone();
+        let active_ds_for_retry = active.data_source.clone();
+        let active_params_for_retry = active.bound_params.clone();
         let active_source_tab = active.source_tab_id.clone();
         let active_affected = active.affected_rows;
         let active_exec_ms = active.exec_ms;
@@ -1210,37 +1474,95 @@ impl Render for ResultsPanel {
 
         if let Some(err_msg) = active_error {
             let jump_cb = self.on_jump_error.clone();
+            let retry_cb = self.on_retry_longer.clone();
             let msg_copy = err_msg.clone();
             let err_copy_btn = err_msg.clone();
+            let next_timeout = active_timed_out_secs.map_or(120u64, |s| {
+                let doubled = s.saturating_mul(2).max(90);
+                if doubled > 300 { 0 } else { doubled }
+            });
+            let retry_label = if next_timeout == 0 {
+                "Retry (No Timeout)".to_string()
+            } else {
+                format!("Retry ({next_timeout}s)")
+            };
 
             return v_flex()
                 .size_full()
                 .bg(theme.sidebar)
                 .child(tab_strip)
+                .when_some(executing_banner, |v, b| v.child(b))
                 .child(
                     h_flex()
                         .m_3()
                         .p_3()
                         .rounded(px(4.0))
                         .border_2()
-                        .border_color(theme.danger)
+                        .border_color(if active_timed_out {
+                            theme.warning
+                        } else {
+                            theme.danger
+                        })
                         .bg(theme.background)
                         .shadow(brutal_shadow(is_dark, 3.0))
                         .gap_2p5()
                         .items_center()
                         .child(
                             Icon::empty()
-                                .path("icons/circle-x.svg")
+                                .path(if active_timed_out {
+                                    "icons/triangle-alert.svg"
+                                } else {
+                                    "icons/circle-x.svg"
+                                })
                                 .small()
-                                .text_color(theme.danger),
+                                .text_color(if active_timed_out {
+                                    theme.warning
+                                } else {
+                                    theme.danger
+                                }),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .text_xs()
                                 .font_family(mono)
-                                .text_color(theme.danger)
+                                .text_color(if active_timed_out {
+                                    theme.foreground
+                                } else {
+                                    theme.danger
+                                })
                                 .child(err_msg),
+                        )
+                        .when(
+                            active_timed_out && retry_cb.is_some() && active_ds_for_retry.is_some(),
+                            |this| {
+                                let cb_r = retry_cb.clone();
+                                let sql_r = active_sql_for_retry.clone();
+                                let ds_r = active_ds_for_retry.clone();
+                                let params_r = active_params_for_retry.clone();
+                                this.child(
+                                    Button::new("res-retry-longer")
+                                        .primary()
+                                        .xsmall()
+                                        .border_1()
+                                        .border_color(ink)
+                                        .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                                        .label(retry_label)
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(cb) = &cb_r {
+                                                cb(
+                                                    active_id,
+                                                    sql_r.clone(),
+                                                    ds_r.clone(),
+                                                    params_r.clone(),
+                                                    next_timeout,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        }),
+                                )
+                            },
                         )
                         .child(
                             Button::new("res-copy-err")
@@ -1285,6 +1607,7 @@ impl Render for ResultsPanel {
                 .size_full()
                 .bg(theme.sidebar)
                 .child(tab_strip)
+                .when_some(executing_banner, |v, b| v.child(b))
                 .child(
                     div()
                         .p_4()
@@ -1422,6 +1745,7 @@ impl Render for ResultsPanel {
             .size_full()
             .bg(theme.sidebar)
             .child(tab_strip)
+            .when_some(executing_banner, |v, b| v.child(b))
             .child(
                 div()
                     .relative()
@@ -1890,6 +2214,8 @@ mod tests {
             fetch_ms: 0.1,
             error: None,
             error_location: None,
+            timed_out: false,
+            timed_out_secs: None,
             source_tab_id: None,
         })
     }
@@ -2003,6 +2329,8 @@ mod tests {
             fetch_ms: 0.2,
             error: None,
             error_location: None,
+            timed_out: false,
+            timed_out_secs: None,
             source_tab_id: None,
         };
         let store = result_tab_to_store(&tab);

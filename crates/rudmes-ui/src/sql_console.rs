@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Payload sent to the live inline ghost-text provider (Copilot LSP or BYOK FIM).
 #[derive(Debug, Clone)]
@@ -234,6 +234,7 @@ pub type GhostRequestCb = Rc<dyn Fn(String, String, usize, Option<DataSourceConf
 pub struct ConsoleCallbacks {
     pub on_run_sql: Option<RunSqlCb>,
     pub on_cancel: Option<CancelDsCb>,
+    pub on_force_cancel: Option<CancelDsCb>,
     pub on_begin_tx: Option<TxActionCb>,
     pub on_commit: Option<TxActionCb>,
     pub on_rollback: Option<TxActionCb>,
@@ -266,6 +267,12 @@ pub struct SqlConsolePanel {
     auto_commit: bool,
     in_transaction: bool,
     running: bool,
+    running_started: Option<Instant>,
+    running_timeout_secs: u64,
+    running_stmt: Option<(usize, usize)>,
+    cancelling: bool,
+    timeout_override_secs: Option<u64>,
+    running_timer_task: Option<Task<()>>,
     param_cache: HashMap<String, String>,
     use_parameters: bool,
     ghost: crate::ai_overlay::GhostTextState,
@@ -411,6 +418,12 @@ impl SqlConsolePanel {
             auto_commit,
             in_transaction: false,
             running: false,
+            running_started: None,
+            running_timeout_secs: 60,
+            running_stmt: None,
+            cancelling: false,
+            timeout_override_secs: None,
+            running_timer_task: None,
             param_cache: HashMap::new(),
             use_parameters: true,
             ghost: crate::ai_overlay::GhostTextState::default(),
@@ -469,7 +482,83 @@ impl SqlConsolePanel {
     }
 
     pub fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        let timeout_secs = self.effective_timeout_secs();
+        self.set_running_with_meta(running, timeout_secs, None, cx);
+    }
+
+    /// Updates running state together with live elapsed timer, threshold, and multi-statement
+    /// progress (`1/5`). Spawns a lightweight 200ms UI ticker ONLY while running (`0%` idle CPU).
+    pub fn set_running_with_meta(
+        &mut self,
+        running: bool,
+        timeout_secs: u64,
+        stmt_progress: Option<(usize, usize)>,
+        cx: &mut Context<Self>,
+    ) {
         self.running = running;
+        self.running_timeout_secs = timeout_secs;
+        self.running_stmt = stmt_progress;
+        if running {
+            if self.running_started.is_none() {
+                self.running_started = Some(Instant::now());
+            }
+            self.cancelling = false;
+            if self.running_timer_task.is_none() {
+                self.running_timer_task = Some(cx.spawn(async move |weak, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(200))
+                            .await;
+                        let keep_going = weak
+                            .update(cx, |this, cx| {
+                                if this.running {
+                                    cx.notify();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self.running_started = None;
+            self.running_stmt = None;
+            self.cancelling = false;
+            self.running_timer_task = None;
+        }
+        cx.notify();
+    }
+
+    /// Marks the currently running query as cancelling so the Stop button escalates to
+    /// `Force Stop` if the database server takes too long to respond to soft cancel.
+    pub fn mark_cancelling(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            self.cancelling = true;
+            cx.notify();
+        }
+    }
+
+    /// Returns the effective query auto-stop threshold (seconds; `0` = Off) for this console tab.
+    #[must_use]
+    pub fn effective_timeout_secs(&self) -> u64 {
+        if let Some(ov) = self.timeout_override_secs {
+            return ov;
+        }
+        self.data_source
+            .as_ref()
+            .map_or(rudmes_core::DEFAULT_QUERY_TIMEOUT_SECS, |ds| {
+                ds.effective_query_timeout_secs()
+            })
+    }
+
+    /// Sets a per-tab auto-stop threshold override (`None` = use Data Source default).
+    pub fn set_timeout_override(&mut self, secs: Option<u64>, cx: &mut Context<Self>) {
+        self.timeout_override_secs = secs;
         cx.notify();
     }
 
@@ -803,7 +892,10 @@ impl SqlConsolePanel {
         }
         if let Some(cb) = self.callbacks.on_run_sql.clone() {
             let tab_id = self.tab_id.clone();
-            let ds = self.data_source.clone();
+            let mut ds = self.data_source.clone();
+            if let (Some(ds_cfg), Some(ov)) = (&mut ds, self.timeout_override_secs) {
+                ds_cfg.query_timeout_secs = Some(ov);
+            }
             cb(tab_id, sql, ds, entire_script, window, cx);
         }
     }
@@ -1011,19 +1103,54 @@ impl Render for SqlConsolePanel {
         let cat_for_menu = self.catalog_store.clone();
         let weak_console = cx.weak_entity();
         let on_cancel = self.callbacks.on_cancel.clone();
+        let on_force_cancel = self.callbacks.on_force_cancel.clone();
         let on_commit = self.callbacks.on_commit.clone();
         let on_rollback = self.callbacks.on_rollback.clone();
         let ds_for_tx = self.data_source.clone();
         let on_bm = self.callbacks.on_bookmark.clone();
 
+        let elapsed_secs = self
+            .running_started
+            .map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let active_timeout = self.running_timeout_secs;
+        let near_timeout =
+            self.running && active_timeout > 0 && elapsed_secs >= (active_timeout as f64) * 0.75;
+        let eff_timeout = self.effective_timeout_secs();
+        let timeout_pill_label = if eff_timeout == 0 {
+            "Timeout: Off ▾".to_string()
+        } else if self.timeout_override_secs.is_some() {
+            format!("Timeout: {eff_timeout}s ▾")
+        } else {
+            format!("Auto: {eff_timeout}s ▾")
+        };
+
         // Zero-allocation read of debounced Run / Script toolbar labels (never parses SQL in render!).
         let run_label = if self.running {
-            SharedString::from("Running…")
+            let stmt_prefix = self
+                .running_stmt
+                .filter(|&(_, total)| total > 1)
+                .map(|(cur, total)| format!("{cur}/{total} • "))
+                .unwrap_or_default();
+            if self.cancelling {
+                SharedString::from(format!("Cancelling… {elapsed_secs:.1}s"))
+            } else if active_timeout > 0 {
+                SharedString::from(format!(
+                    "{stmt_prefix}Running {elapsed_secs:.1}s / {active_timeout}s"
+                ))
+            } else {
+                SharedString::from(format!("{stmt_prefix}Running {elapsed_secs:.1}s"))
+            }
         } else {
             self.cached_run_label.clone()
         };
         let run_tooltip = if self.running {
-            SharedString::from("Query execution in progress")
+            SharedString::from(if active_timeout > 0 {
+                format!(
+                    "Query running ({elapsed_secs:.1}s) — auto-stops at {active_timeout}s (press ⌘F2 to stop early)"
+                )
+            } else {
+                format!("Query running ({elapsed_secs:.1}s) — press ⌘F2 to stop")
+            })
         } else {
             self.cached_run_tooltip.clone()
         };
@@ -1160,20 +1287,59 @@ impl Render for SqlConsolePanel {
                             })),
                     )
                     .when(self.running, |this| {
-                        this.child(
+                        let is_cancelling = self.cancelling;
+                        let on_force = on_force_cancel.clone();
+                        this.when(near_timeout && !is_cancelling, |row| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(theme.warning)
+                                    .text_size(px(10.0))
+                                    .font_family(theme.mono_font_family.clone())
+                                    .font_features(tabular_nums())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.warning)
+                                    .child(format!(
+                                        "Auto-stop in {:.0}s",
+                                        (active_timeout as f64 - elapsed_secs).max(0.0)
+                                    )),
+                            )
+                        })
+                        .child(
                             Button::new(SharedString::from(format!("con-stop-{}", self.tab_id)))
-                                .outline()
+                                .danger()
                                 .xsmall()
-                                .border_1()
+                                .border_2()
                                 .border_color(brutal_ink(is_dark))
+                                .shadow(brutal_shadow(is_dark, 1.5))
                                 .icon(Icon::empty().path("icons/square.svg"))
-                                .label("Stop")
-                                .tooltip(tooltip_with_shortcut("Cancel query", SHORTCUT_CANCEL))
-                                .on_click(move |_, _, cx| {
-                                    if let (Some(id), Some(cb)) = (cur_ds_id, &on_cancel) {
-                                        cb(id, cx);
+                                .label(if is_cancelling { "Force Stop" } else { "Stop" })
+                                .tooltip(if is_cancelling {
+                                    "Force-kill DB session & close stuck connection immediately"
+                                        .to_string()
+                                } else {
+                                    tooltip_with_shortcut(
+                                        "Stop running query cleanly (click again to Force Stop)",
+                                        SHORTCUT_CANCEL,
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(id) = cur_ds_id {
+                                        if is_cancelling {
+                                            if let Some(cb) = &on_force {
+                                                cb(id, cx);
+                                            }
+                                        } else {
+                                            this.mark_cancelling(cx);
+                                            if let Some(cb) = &on_cancel {
+                                                cb(id, cx);
+                                            }
+                                        }
                                     }
-                                }),
+                                })),
                         )
                     })
                     .child(
@@ -1355,6 +1521,63 @@ impl Render for SqlConsolePanel {
                             .ml_auto()
                             .gap_1()
                             .items_center()
+                            .child({
+                                let w_to = cx.weak_entity();
+                                let cur_ov = self.timeout_override_secs;
+                                let ds_default_secs = self
+                                    .data_source
+                                    .as_ref()
+                                    .map_or(rudmes_core::DEFAULT_QUERY_TIMEOUT_SECS, |d| {
+                                        d.effective_query_timeout_secs()
+                                    });
+                                Button::new(SharedString::from(format!(
+                                    "con-timeout-{}",
+                                    self.tab_id
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .label(timeout_pill_label)
+                                .tooltip(
+                                    "Auto-stop query threshold (prevents hung queries & server DB locks)",
+                                )
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    let w0 = w_to.clone();
+                                    menu = menu
+                                        .label("Query Auto-Stop Threshold")
+                                        .item(
+                                            PopupMenuItem::new(format!(
+                                                "Auto (Data Source default: {ds_default_secs}s)"
+                                            ))
+                                            .checked(cur_ov.is_none())
+                                            .on_click(move |_, _, cx| {
+                                                let _ = w0.update(cx, |this, cx| {
+                                                    this.set_timeout_override(None, cx);
+                                                });
+                                            }),
+                                        )
+                                        .separator();
+                                    for (secs, lbl) in [
+                                        (30u64, "30 seconds"),
+                                        (45u64, "45 seconds (PROD safe)"),
+                                        (60u64, "60 seconds (Default)"),
+                                        (120u64, "2 minutes"),
+                                        (300u64, "5 minutes"),
+                                        (0u64, "Off (Unlimited — manual stop only)"),
+                                    ] {
+                                        let w_i = w_to.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(lbl)
+                                                .checked(cur_ov == Some(secs))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = w_i.update(cx, |this, cx| {
+                                                        this.set_timeout_override(Some(secs), cx);
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                })
+                            })
                             .child(
                                 Button::new(SharedString::from(format!("con-tx-{}", self.tab_id)))
                                     .ghost()

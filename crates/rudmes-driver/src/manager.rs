@@ -46,6 +46,7 @@ pub struct ManagedSession {
     handle: Option<Arc<dyn SessionHandle>>,
     tunnel: Option<SshTunnel>,
     state: SessionStateMachine,
+    applied_timeout_secs: Option<u64>,
     last_used: Instant,
 }
 
@@ -226,6 +227,48 @@ impl ConnectionManager {
         }
     }
 
+    /// Escalated Tier-2 force stop: issues server-side `force_kill` (e.g. `KILL CONNECTION`),
+    /// drops the stuck transport, and resets the session cleanly.
+    ///
+    /// **Transaction Safety:** If the session had an active manual transaction, it transitions
+    /// to [`SessionState::Broken`] (never silently reconnecting) and returns `Ok(true)`.
+    /// Returns `Ok(false)` when an auto-commit session was cleanly reset.
+    pub async fn force_interrupt(&self, ds_id: DataSourceId) -> Result<bool> {
+        let (cancel_handle, handle_to_close, tunnel_to_close, was_in_tx) = {
+            let mut map = self.sessions.lock();
+            let Some(existing) = map.get_mut(&ds_id) else {
+                return Ok(false);
+            };
+            let cancel = existing.handle.as_ref().map(|h| h.cancel_handle());
+            let in_tx = existing.state.is_in_transaction();
+            if in_tx {
+                let _ = existing
+                    .state
+                    .on_connection_lost("query force-interrupted while in manual transaction");
+                let h = existing.handle.take();
+                let t = existing.tunnel.take();
+                (cancel, h, t, true)
+            } else {
+                let removed = map.remove(&ds_id);
+                let (h, t) = removed
+                    .map(|s| (s.handle, s.tunnel))
+                    .unwrap_or((None, None));
+                (cancel, h, t, false)
+            }
+        };
+
+        if let Some(cancel) = cancel_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(3), cancel.force_kill()).await;
+        }
+        if let Some(h) = handle_to_close {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h.close()).await;
+        }
+        if let Some(t) = tunnel_to_close {
+            let _ = tokio::time::timeout(Duration::from_secs(2), t.close()).await;
+        }
+        Ok(was_in_tx)
+    }
+
     /// Returns the current lifecycle state for a data source (without connecting!).
     #[must_use]
     pub fn session_state(&self, ds_id: DataSourceId) -> SessionState {
@@ -282,6 +325,7 @@ impl ConnectionManager {
             handle: Some(handle.clone()),
             tunnel,
             state: sm,
+            applied_timeout_secs: None,
             last_used: Instant::now(),
         };
 
@@ -457,12 +501,28 @@ impl ConnectionManager {
         result
     }
 
-    /// Streams SQL results over a bounded channel (`cap = 16`).
+    /// Streams SQL results over a bounded channel (`cap = 16`) using the data source's
+    /// configured query timeout threshold.
     pub async fn execute_stream(
         &self,
         config: &DataSourceConfig,
         sql: &str,
         params: &[SqlValue],
+        tx: tokio::sync::mpsc::Sender<Result<QueryBatch>>,
+        host_key_prompt: Option<HostKeyPromptFn>,
+    ) -> Result<()> {
+        self.execute_stream_with_timeout(config, sql, params, None, tx, host_key_prompt)
+            .await
+    }
+
+    /// Streams SQL results over a bounded channel (`cap = 16`), applying server-side
+    /// execution timeout (`MAX_EXECUTION_TIME` / `statement_timeout`) when changed.
+    pub async fn execute_stream_with_timeout(
+        &self,
+        config: &DataSourceConfig,
+        sql: &str,
+        params: &[SqlValue],
+        timeout_override_secs: Option<u64>,
         tx: tokio::sync::mpsc::Sender<Result<QueryBatch>>,
         host_key_prompt: Option<HostKeyPromptFn>,
     ) -> Result<()> {
@@ -473,20 +533,32 @@ impl ConnectionManager {
             ));
         }
         let handle = self.ensure_connected(config, host_key_prompt).await?;
+        let target_timeout =
+            timeout_override_secs.unwrap_or_else(|| config.effective_query_timeout_secs());
 
-        {
+        let needs_timeout_sync = {
             let mut map = self.sessions.lock();
             if let Some(s) = map.get_mut(&config.id) {
                 s.state.begin_execute()?;
                 s.last_used = Instant::now();
+                s.applied_timeout_secs != Some(target_timeout)
+            } else {
+                false
             }
-        }
+        };
         let mut guard = ExecuteGuard {
             sessions: self.sessions.clone(),
             ds_id: config.id,
             handle: handle.clone(),
             completed: false,
         };
+
+        if needs_timeout_sync {
+            Self::apply_server_query_timeout(config.dialect, handle.as_ref(), target_timeout).await;
+            if let Some(s) = self.sessions.lock().get_mut(&config.id) {
+                s.applied_timeout_secs = Some(target_timeout);
+            }
+        }
 
         let result = handle.execute_stream(sql, params, tx).await;
 
@@ -723,5 +795,291 @@ impl ConnectionManager {
                 Err(err)
             }
         }
+    }
+
+    async fn apply_server_query_timeout(
+        dialect: DialectId,
+        handle: &dyn SessionHandle,
+        timeout_secs: u64,
+    ) {
+        let timeout_ms = timeout_secs.saturating_mul(1000);
+        match dialect {
+            DialectId::MySql | DialectId::MariaDb | DialectId::TiDb | DialectId::SingleStore => {
+                // `0` disables server-side MAX_EXECUTION_TIME on MySQL/MariaDB.
+                let sql = format!("SET SESSION MAX_EXECUTION_TIME = {timeout_ms}");
+                let _ = handle.execute(&sql, &[]).await;
+            }
+            DialectId::PostgreSql
+            | DialectId::CockroachDb
+            | DialectId::Greenplum
+            | DialectId::Redshift => {
+                let sql = if timeout_ms == 0 {
+                    "SET SESSION statement_timeout = '0'".to_string()
+                } else {
+                    format!("SET SESSION statement_timeout = '{timeout_ms}ms'")
+                };
+                let _ = handle.execute(&sql, &[]).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::{
+        CancelHandle, CatalogIntrospector, DdlGenerator, ExplainNode, ExplainProvider,
+        ObjectSummary, SchemaInfo, TableDetailInfo, TypeSystem,
+    };
+    use async_trait::async_trait;
+    use rudmes_core::{IntrospectionLevel, ObjectKind};
+    use rudmes_crypto::InMemorySecretStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockCancel {
+        soft_calls: Arc<AtomicUsize>,
+        force_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl CancelHandle for MockCancel {
+        async fn cancel(&self) -> Result<()> {
+            self.soft_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn force_kill(&self) -> Result<()> {
+            self.force_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct MockSession {
+        cancel: Arc<MockCancel>,
+        executed: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl SessionHandle for MockSession {
+        fn dialect(&self) -> DialectId {
+            DialectId::MySql
+        }
+        async fn ping(&self) -> Result<DiagnosticsReport> {
+            Ok(DiagnosticsReport {
+                server_version: "8.4".into(),
+                latency_ms: 1.0,
+                tls_active: false,
+                current_database: None,
+            })
+        }
+        async fn execute(&self, sql: &str, _params: &[SqlValue]) -> Result<QueryResult> {
+            self.executed.lock().push(sql.to_string());
+            Ok(QueryResult::default())
+        }
+        async fn execute_stream(
+            &self,
+            sql: &str,
+            _params: &[SqlValue],
+            tx: tokio::sync::mpsc::Sender<Result<QueryBatch>>,
+        ) -> Result<()> {
+            self.executed.lock().push(sql.to_string());
+            let _ = tx
+                .send(Ok(QueryBatch {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    affected_rows: Some(0),
+                    done: true,
+                }))
+                .await;
+            Ok(())
+        }
+        async fn begin_transaction(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn commit(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn rollback(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn set_read_only(&self, _ro: bool) -> Result<()> {
+            Ok(())
+        }
+        fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+            self.cancel.clone()
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct DummyTypes;
+    impl TypeSystem for DummyTypes {
+        fn dialect(&self) -> DialectId {
+            DialectId::MySql
+        }
+    }
+    struct DummyIntro;
+    #[async_trait]
+    impl CatalogIntrospector for DummyIntro {
+        async fn list_schemas(&self, _s: &dyn SessionHandle) -> Result<Vec<SchemaInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_objects(
+            &self,
+            _s: &dyn SessionHandle,
+            _sc: &str,
+            _l: IntrospectionLevel,
+        ) -> Result<Vec<ObjectSummary>> {
+            Ok(Vec::new())
+        }
+        async fn introspect_object(
+            &self,
+            _s: &dyn SessionHandle,
+            sc: &str,
+            n: &str,
+            k: ObjectKind,
+            _l: IntrospectionLevel,
+        ) -> Result<TableDetailInfo> {
+            Ok(TableDetailInfo {
+                summary: ObjectSummary {
+                    catalog_name: String::new(),
+                    schema_name: sc.into(),
+                    name: n.into(),
+                    kind: k,
+                    row_estimate: None,
+                    comment: None,
+                },
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+                ddl_source: None,
+            })
+        }
+    }
+    struct DummyDdl;
+    impl DdlGenerator for DummyDdl {
+        fn dialect(&self) -> DialectId {
+            DialectId::MySql
+        }
+        fn generate_create_table(&self, _d: &TableDetailInfo) -> String {
+            String::new()
+        }
+    }
+    struct DummyExplain;
+    #[async_trait]
+    impl ExplainProvider for DummyExplain {
+        async fn explain(
+            &self,
+            _s: &dyn SessionHandle,
+            _sql: &str,
+            _a: bool,
+        ) -> Result<ExplainNode> {
+            Ok(ExplainNode {
+                operator: "SCAN".into(),
+                relation: None,
+                estimated_cost: None,
+                estimated_rows: None,
+                actual_time_ms: None,
+                actual_rows: None,
+                detail: String::new(),
+                children: Vec::new(),
+            })
+        }
+    }
+    struct MockDriver {
+        cancel: Arc<MockCancel>,
+        executed: Arc<Mutex<Vec<String>>>,
+        types: DummyTypes,
+        intro: DummyIntro,
+        ddl: DummyDdl,
+        explain: DummyExplain,
+    }
+    #[async_trait]
+    impl DatabaseDriver for MockDriver {
+        fn dialect(&self) -> DialectId {
+            DialectId::MySql
+        }
+        async fn connect(&self, _ctx: ConnectContext) -> Result<Arc<dyn SessionHandle>> {
+            Ok(Arc::new(MockSession {
+                cancel: self.cancel.clone(),
+                executed: self.executed.clone(),
+            }))
+        }
+        fn type_system(&self) -> &dyn TypeSystem {
+            &self.types
+        }
+        fn introspector(&self) -> &dyn CatalogIntrospector {
+            &self.intro
+        }
+        fn ddl_generator(&self) -> &dyn DdlGenerator {
+            &self.ddl
+        }
+        fn explain_provider(&self) -> &dyn ExplainProvider {
+            &self.explain
+        }
+    }
+
+    #[tokio::test]
+    async fn applies_server_timeout_once_and_force_interrupt_respects_manual_tx_rule() {
+        let soft = Arc::new(AtomicUsize::new(0));
+        let force = Arc::new(AtomicUsize::new(0));
+        let executed = Arc::new(Mutex::new(Vec::new()));
+
+        let mut reg = DriverRegistry::new();
+        reg.register(Arc::new(MockDriver {
+            cancel: Arc::new(MockCancel {
+                soft_calls: soft.clone(),
+                force_calls: force.clone(),
+            }),
+            executed: executed.clone(),
+            types: DummyTypes,
+            intro: DummyIntro,
+            ddl: DummyDdl,
+            explain: DummyExplain,
+        }));
+        let mgr = ConnectionManager::new(Arc::new(reg), Arc::new(InMemorySecretStore::new()));
+        let cfg = DataSourceConfig::new("dev-mysql", DialectId::MySql);
+
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(4);
+        mgr.execute_stream_with_timeout(&cfg, "SELECT 1", &[], Some(45), tx1, None)
+            .await
+            .unwrap();
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(4);
+        mgr.execute_stream_with_timeout(&cfg, "SELECT 2", &[], Some(45), tx2, None)
+            .await
+            .unwrap();
+
+        // Server timeout applied once (cached for subsequent identical threshold).
+        {
+            let log = executed.lock();
+            let timeout_stmts = log
+                .iter()
+                .filter(|s| s.contains("MAX_EXECUTION_TIME = 45000"))
+                .count();
+            assert_eq!(timeout_stmts, 1);
+        }
+
+        // Force interrupt on auto-commit resets cleanly (`was_in_tx = false`).
+        let was_tx = mgr.force_interrupt(cfg.id).await.unwrap();
+        assert!(!was_tx);
+        assert_eq!(force.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.session_state(cfg.id), SessionState::Disconnected);
+
+        // Force interrupt during manual transaction MUST lock session to `Broken`!
+        mgr.begin_transaction(&cfg).await.unwrap();
+        assert_eq!(mgr.session_state(cfg.id), SessionState::InTransaction);
+        let was_tx2 = mgr.force_interrupt(cfg.id).await.unwrap();
+        assert!(was_tx2);
+        assert_eq!(mgr.session_state(cfg.id), SessionState::Broken);
+        // Subsequent queries MUST fail instead of silently reconnecting!
+        let err = match mgr.ensure_connected(&cfg, None).await {
+            Ok(_) => panic!("expected TransactionBroken error"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, ErrorCode::TransactionBroken);
     }
 }

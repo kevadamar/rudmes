@@ -215,6 +215,16 @@ pub fn open_connection_dialog(
     let idle_in = cx.new(|cx| {
         InputState::new(window, cx).default_value(init_cfg.idle_timeout_secs.to_string())
     });
+    let query_timeout_in = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Auto (45s PROD / 60s, 0 = Off)")
+            .default_value(
+                init_cfg
+                    .query_timeout_secs
+                    .map(|s| s.to_string())
+                    .unwrap_or_default(),
+            )
+    });
 
     let draft = Arc::new(RwLock::new(DialogDraft {
         id: init_cfg.id,
@@ -255,6 +265,7 @@ pub fn open_connection_dialog(
         ssh_jump_in,
         ssh_secret_in,
         idle_in,
+        query_timeout_in,
     };
 
     window.open_dialog(cx, move |dialog, _window, cx| {
@@ -553,6 +564,7 @@ pub fn open_connection_dialog(
                     }
                 }))
                 .child(field_row("Idle Timeout (s)", Input::new(&fields.idle_in).xsmall().font_features(tabular_nums()), &theme))
+                .child(field_row("Query Timeout (s)", Input::new(&fields.query_timeout_in).xsmall().font_features(tabular_nums()), &theme))
                 .child(field_row(
                     "Introspection",
                     h_flex()
@@ -720,6 +732,7 @@ struct DialogFields {
     ssh_jump_in: Entity<InputState>,
     ssh_secret_in: Entity<InputState>,
     idle_in: Entity<InputState>,
+    query_timeout_in: Entity<InputState>,
 }
 
 fn build_request(
@@ -755,6 +768,15 @@ fn build_request(
         .trim()
         .parse::<u64>()
         .unwrap_or(900);
+    let query_timeout_secs = {
+        let raw = f.query_timeout_in.read(cx).value();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            trimmed.parse::<u64>().ok()
+        }
+    };
 
     let ssh = if d.ssh_enabled {
         let key_path = f.ssh_key_in.read(cx).value().trim().to_string();
@@ -814,6 +836,7 @@ fn build_request(
         read_only: d.read_only,
         auto_commit: d.auto_commit,
         idle_timeout_secs: idle_secs,
+        query_timeout_secs,
         disable_literal_history: d.disable_literal_history,
         introspection_level: d.introspection_level,
         startup_script: None,

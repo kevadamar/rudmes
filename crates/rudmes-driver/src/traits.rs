@@ -106,8 +106,15 @@ pub struct TableDetailInfo {
 /// Handle used to issue server-side cancellation for an active query.
 #[async_trait]
 pub trait CancelHandle: Send + Sync {
-    /// Requests cancellation of the currently running statement.
+    /// Requests soft cancellation of the currently running statement without
+    /// terminating the session (`KILL QUERY` / `pg_cancel_backend` / `sqlite3_interrupt`).
     async fn cancel(&self) -> Result<()>;
+
+    /// Escalated hard termination when soft cancel fails or the server session is stuck
+    /// (e.g. `KILL CONNECTION` on MySQL). Defaults to [`CancelHandle::cancel`].
+    async fn force_kill(&self) -> Result<()> {
+        self.cancel().await
+    }
 }
 
 /// Dialect-level type mapping and identifier formatting seam.
