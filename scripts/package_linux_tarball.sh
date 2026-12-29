@@ -3,7 +3,7 @@
 # multi-size hicolor PNG icons, and a one-line user installer.
 set -euo pipefail
 
-VERSION="${1:-0.1.1}"
+VERSION="${1:-0.1.2}"
 VERSION="${VERSION#v}"
 BIN_PATH="target/release/rudmes"
 STAGE="dist/rudmes-v${VERSION}-x86_64-unknown-linux-gnu"
