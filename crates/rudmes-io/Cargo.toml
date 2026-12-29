@@ -20,5 +20,10 @@ rust_xlsxwriter.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+rudmes-driver-sqlite.workspace = true
+rusqlite.workspace = true

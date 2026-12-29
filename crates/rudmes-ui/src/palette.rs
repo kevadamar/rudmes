@@ -1,7 +1,7 @@
 //! Command Palette dialog (`Cmd+Shift+A`) backed by `gpui_component::command`.
 
 use crate::actions::{
-    AiInlinePrompt, CancelQuery, ColumnsList, CommitChanges, ExecuteQuery, FormatSql,
+    AiInlinePrompt, CancelQuery, ColumnsList, CommitChanges, DumpDatabase, ExecuteQuery, FormatSql,
     GotoDatabaseObject, ImportDataGrip, NewConnection, NewSqlConsole, OpenFile, OpenHistory,
     OpenSettings, ReclaimMemory, RollbackChanges, RunScript, ShowExplainPanel, ShowHistoryPanel,
     ShowOutputPanel, ShowProblemsPanel, ShowResultsPanel, ShowServicesPanel, ToggleBookmark,
@@ -52,6 +52,21 @@ pub fn open_command_palette(window: &mut Window, cx: &mut App) {
                             .icon(Icon::empty().path("icons/folder-open.svg"))
                             .keywords(["sqlite", "duckdb", "csv", "parquet", "sql"])
                             .action(Box::new(OpenFile)),
+                    )
+                    .item(
+                        CommandItem::new()
+                            .label("Dump Database / Schema to .sql…")
+                            .icon(Icon::empty().path("icons/file-text.svg"))
+                            .keywords([
+                                "dump",
+                                "export",
+                                "backup",
+                                "sql",
+                                "mysqldump",
+                                "pg_dump",
+                                "schema",
+                            ])
+                            .action(Box::new(DumpDatabase)),
                     )
                     .item(
                         CommandItem::new()

@@ -29,6 +29,7 @@ actions!(
         OpenFile,
         AttachFolder,
         ImportDataGrip,
+        DumpDatabase,
         TryDemoDb,
         ToggleLeftDock,
         ToggleBottomDock,

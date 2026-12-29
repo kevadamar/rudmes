@@ -13,7 +13,8 @@ pub mod url;
 
 pub use conformance::run_driver_conformance;
 pub use manager::{
-    ConnectionManager, EphemeralSession, ManagedSession, SessionId, SessionSnapshot,
+    CliDumpEndpoint, ConnectionManager, EphemeralSession, ManagedSession, SessionId,
+    SessionSnapshot,
 };
 pub use readonly::is_mutating_sql;
 pub use state::{SessionState, SessionStateMachine};

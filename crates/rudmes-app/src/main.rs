@@ -22,11 +22,14 @@ use rudmes_driver_postgres::PostgresDriver;
 use rudmes_driver_sqlite::{SqliteDriver, seed_demo_database};
 use rudmes_grid::ChunkedColumnStore;
 use rudmes_introspect::IntrospectionOrchestrator;
+use rudmes_io::{
+    DumpEngine, DumpProgress, prepare_dump_command_with_options, run_builtin_sql_dump, run_cli_dump,
+};
 use rudmes_ssh::{HostKeyChallenge, HostKeyDecision};
 use rudmes_storage::{CatalogStore, DataSourceStore, HistoryStore, StateStore, default_data_dir};
 use rudmes_ui::{
     AiBackendKind, AiInlinePrompt, AiSettingsConfig, ConnectionTestResult, CopilotAuthCallbacks,
-    CopilotDeviceCodeInfo, ExplainViewNode, GotoDatabaseObject, InlineCompletionHook,
+    CopilotDeviceCodeInfo, DumpDatabase, ExplainViewNode, GotoDatabaseObject, InlineCompletionHook,
     NewConnection, NewSqlConsole, OpenCommandPalette, OpenFile, OpenHistory, OpenNotebook,
     OpenSettings, QueryRunOutcome, QuickDoc, QuitApp, QuitChoice, ReclaimMemory, RefreshCatalog,
     RefreshResult, ScrollFromEditor, ServiceRow, ShellHooks, TofuChoice, ToggleBottomDock,
@@ -92,6 +95,51 @@ impl Drop for ActiveExecGuard {
     }
 }
 
+/// Tracks active SQL dump cancellation tokens per Data Source so clicking
+/// **Stop Dump** aborts built-in streaming or kills native CLI immediately.
+#[derive(Clone, Default)]
+struct ActiveDumps {
+    inner: Arc<parking_lot::Mutex<HashMap<DataSourceId, (u64, CancellationToken)>>>,
+    next_seq: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ActiveDumps {
+    fn register(&self, ds_id: DataSourceId, token: CancellationToken) -> u64 {
+        let seq = self
+            .next_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some((_, prev)) = self.inner.lock().insert(ds_id, (seq, token)) {
+            prev.cancel();
+        }
+        seq
+    }
+
+    fn cancel(&self, ds_id: DataSourceId) {
+        if let Some((_, tok)) = self.inner.lock().get(&ds_id) {
+            tok.cancel();
+        }
+    }
+
+    fn remove_if_seq(&self, ds_id: DataSourceId, seq: u64) {
+        let mut map = self.inner.lock();
+        if map.get(&ds_id).is_some_and(|(cur, _)| *cur == seq) {
+            map.remove(&ds_id);
+        }
+    }
+}
+
+struct ActiveDumpGuard {
+    registry: ActiveDumps,
+    ds_id: DataSourceId,
+    seq: u64,
+}
+
+impl Drop for ActiveDumpGuard {
+    fn drop(&mut self) {
+        self.registry.remove_if_seq(self.ds_id, self.seq);
+    }
+}
+
 fn parse_smoke_exit_ms() -> Option<u64> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -133,6 +181,8 @@ fn build_app_menus() -> Vec<Menu> {
             MenuItem::action("New SQL Console", NewSqlConsole),
             MenuItem::action("New SQL Notebook", OpenNotebook),
             MenuItem::action("Open File…", OpenFile),
+            MenuItem::separator(),
+            MenuItem::action("Dump Database / Schema to .sql…", DumpDatabase),
         ]),
         Menu::new("Navigate").items(vec![
             MenuItem::action("Go to Database Object…", GotoDatabaseObject),
@@ -1047,6 +1097,11 @@ fn main() -> Result<()> {
             let mgr_cancel = manager_for_hooks.clone();
             let br_force = bridge_for_hooks.clone();
             let mgr_force = manager_for_hooks.clone();
+            let br_dump = bridge_for_hooks.clone();
+            let mgr_dump = manager_for_hooks.clone();
+            let active_dumps = ActiveDumps::default();
+            let dumps_for_run = active_dumps.clone();
+            let dumps_for_cancel = active_dumps;
             let br_btx = bridge_for_hooks.clone();
             let mgr_btx = manager_for_hooks.clone();
             let br_ctx = bridge_for_hooks.clone();
@@ -1793,6 +1848,158 @@ fn main() -> Result<()> {
                         },
                         move |res, cx| cx.update(|cx| done(res, cx)),
                     );
+                })),
+                dump_database: Some(Arc::new(move |cfg, opts, mut on_progress, cx| {
+                    let mgr = mgr_dump.clone();
+                    let dumps_reg = dumps_for_run.clone();
+                    let ds_id = cfg.id;
+                    br_dump.spawn_stream_to_gpui(
+                        cx,
+                        16,
+                        move |bridge_token, ui_tx| async move {
+                            let start = Instant::now();
+                            let dump_cancel = bridge_token.child_token();
+                            let seq = dumps_reg.register(ds_id, dump_cancel.clone());
+                            let _guard = ActiveDumpGuard {
+                                registry: dumps_reg,
+                                ds_id,
+                                seq,
+                            };
+                            let out_path = opts.output_path.clone();
+
+                            let make_err =
+                                |err_msg: String, out: std::path::PathBuf| DumpProgress {
+                                    stage: "Dump failed".to_string(),
+                                    current_table: None,
+                                    table_index: 0,
+                                    total_tables: 0,
+                                    rows_written: 0,
+                                    bytes_written: 0,
+                                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                                    done: true,
+                                    cancelled: false,
+                                    error: Some(err_msg),
+                                    output_path: out,
+                                };
+
+                            match opts.engine {
+                                DumpEngine::BuiltInSql => {
+                                    let _ = ui_tx
+                                        .send(DumpProgress {
+                                            stage: "Opening isolated read-only snapshot…"
+                                                .to_string(),
+                                            current_table: None,
+                                            table_index: 0,
+                                            total_tables: 0,
+                                            rows_written: 0,
+                                            bytes_written: 0,
+                                            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                                            done: false,
+                                            cancelled: false,
+                                            error: None,
+                                            output_path: out_path.clone(),
+                                        })
+                                        .await;
+
+                                    let session = match mgr.open_dump_session(&cfg).await {
+                                        Ok(s) => s,
+                                        Err(err) => {
+                                            let _ = ui_tx
+                                                .send(make_err(err.message, out_path))
+                                                .await;
+                                            return;
+                                        }
+                                    };
+                                    let driver = match mgr.driver(cfg.dialect) {
+                                        Ok(d) => d,
+                                        Err(err) => {
+                                            session.close().await;
+                                            let _ = ui_tx
+                                                .send(make_err(err.message, out_path))
+                                                .await;
+                                            return;
+                                        }
+                                    };
+
+                                    let res = run_builtin_sql_dump(
+                                        &cfg,
+                                        driver.as_ref(),
+                                        session.handle(),
+                                        &opts,
+                                        dump_cancel,
+                                        ui_tx.clone(),
+                                    )
+                                    .await;
+                                    session.close().await;
+
+                                    if let Err(err) = res {
+                                        let _ = ui_tx.send(make_err(err.message, out_path)).await;
+                                    }
+                                }
+                                DumpEngine::NativeCli => {
+                                    let _ = ui_tx
+                                        .send(DumpProgress {
+                                            stage: "Preparing secure CLI endpoint…".to_string(),
+                                            current_table: None,
+                                            table_index: 0,
+                                            total_tables: 0,
+                                            rows_written: 0,
+                                            bytes_written: 0,
+                                            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                                            done: false,
+                                            cancelled: false,
+                                            error: None,
+                                            output_path: out_path.clone(),
+                                        })
+                                        .await;
+
+                                    let endpoint = match mgr.prepare_cli_endpoint(&cfg).await {
+                                        Ok(ep) => ep,
+                                        Err(err) => {
+                                            let _ = ui_tx
+                                                .send(make_err(err.message, out_path))
+                                                .await;
+                                            return;
+                                        }
+                                    };
+                                    let prepared = match prepare_dump_command_with_options(
+                                        &cfg,
+                                        endpoint.password.as_ref(),
+                                        &endpoint.effective_host,
+                                        endpoint.effective_port,
+                                        &opts,
+                                    ) {
+                                        Ok(cmd) => cmd,
+                                        Err(err) => {
+                                            endpoint.close().await;
+                                            let _ = ui_tx
+                                                .send(make_err(err.message, out_path))
+                                                .await;
+                                            return;
+                                        }
+                                    };
+                                    let res = run_cli_dump(
+                                        prepared,
+                                        out_path.clone(),
+                                        dump_cancel,
+                                        ui_tx.clone(),
+                                    )
+                                    .await;
+                                    endpoint.close().await;
+
+                                    if let Err(err) = res {
+                                        let _ = ui_tx.send(make_err(err.message, out_path)).await;
+                                    }
+                                }
+                            }
+                        },
+                        move |prog, cx| {
+                            cx.update(|cx| on_progress(prog, cx));
+                        },
+                    );
+                })),
+                cancel_dump: Some(Arc::new(move |ds_id, _cx| {
+                    dumps_for_cancel.cancel(ds_id);
                 })),
                 begin_tx: Some(Arc::new(move |cfg, done, cx| {
                     let mgr = mgr_btx.clone();
