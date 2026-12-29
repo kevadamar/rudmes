@@ -8,7 +8,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::theme::ActiveTheme as _;
-use gpui_component::{Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use parking_lot::RwLock;
 use rudmes_core::{
     DataSourceConfig, DataSourceId, DialectId, EnvironmentTag, IntrospectionLevel, SecretString,
@@ -360,10 +360,11 @@ pub fn open_connection_dialog(
                             ].into_iter().map(|(dia, lbl)| {
                                 let d = draft.clone();
                                 let f_port = fields.port_in.clone();
+                                let is_sel = state.dialect == dia;
                                 Button::new(lbl)
                                     .xsmall()
-                                    .selected(state.dialect == dia)
-                                    .outline()
+                                    .when(is_sel, |b| b.primary())
+                                    .when(!is_sel, |b| b.outline())
                                     .label(lbl)
                                     .on_click(move |_, window, cx| {
                                         d.write().dialect = dia;
@@ -413,8 +414,8 @@ pub fn open_connection_dialog(
                                 let label = tag.label().to_string();
                                 Button::new(label.clone())
                                     .xsmall()
-                                    .selected(active)
                                     .outline()
+                                    .when(active, |b| b.border_2().border_color(theme.link))
                                     .child(
                                         div()
                                             .px_1p5()
@@ -453,10 +454,11 @@ pub fn open_connection_dialog(
                             (TlsMode::VerifyFull, "verify-full"),
                         ].into_iter().map(|(mode, lbl)| {
                             let d = draft.clone();
+                            let is_sel = state.tls_mode == mode;
                             Button::new(lbl)
                                 .xsmall()
-                                .selected(state.tls_mode == mode)
-                                .outline()
+                                .when(is_sel, |b| b.primary())
+                                .when(!is_sel, |b| b.outline())
                                 .label(lbl)
                                 .on_click(move |_, window, _| {
                                     d.write().tls_mode = mode;
@@ -477,8 +479,8 @@ pub fn open_connection_dialog(
                             let d = draft.clone();
                             Button::new("dlg-ssh-toggle")
                                 .xsmall()
-                                .selected(state.ssh_enabled)
-                                .outline()
+                                .when(state.ssh_enabled, |b| b.primary())
+                                .when(!state.ssh_enabled, |b| b.outline())
                                 .label(if state.ssh_enabled { "SSH Tunnel: ON" } else { "SSH Tunnel: OFF" })
                                 .on_click(move |_, window, _| {
                                     let mut w = d.write();
@@ -511,8 +513,8 @@ pub fn open_connection_dialog(
                                 let d = draft.clone();
                                 Button::new("ssh-auth-key")
                                     .xsmall()
-                                    .outline()
-                                    .selected(!state.ssh_auth_password)
+                                    .when(!state.ssh_auth_password, |b| b.primary())
+                                    .when(state.ssh_auth_password, |b| b.outline())
                                     .label("Key / Agent")
                                     .on_click(move |_, window, _| {
                                         d.write().ssh_auth_password = false;
@@ -523,8 +525,8 @@ pub fn open_connection_dialog(
                                 let d = draft.clone();
                                 Button::new("ssh-auth-pw")
                                     .xsmall()
-                                    .outline()
-                                    .selected(state.ssh_auth_password)
+                                    .when(state.ssh_auth_password, |b| b.primary())
+                                    .when(!state.ssh_auth_password, |b| b.outline())
                                     .label("Password")
                                     .on_click(move |_, window, _| {
                                         d.write().ssh_auth_password = true;
@@ -576,10 +578,11 @@ pub fn open_connection_dialog(
                             (IntrospectionLevel::Level3, "L3 Full DDL"),
                         ].into_iter().map(|(lvl, lbl)| {
                             let d = draft.clone();
+                            let is_sel = state.introspection_level == lvl;
                             Button::new(lbl)
                                 .xsmall()
-                                .outline()
-                                .selected(state.introspection_level == lvl)
+                                .when(is_sel, |b| b.primary())
+                                .when(!is_sel, |b| b.outline())
                                 .label(lbl)
                                 .on_click(move |_, window, _| {
                                     d.write().introspection_level = lvl;
@@ -594,10 +597,11 @@ pub fn open_connection_dialog(
                         .gap_1()
                         .child({
                             let d = draft.clone();
+                            let is_global = state.scope == DataSourceScope::Global;
                             Button::new("scope-global")
                                 .xsmall()
-                                .outline()
-                                .selected(state.scope == DataSourceScope::Global)
+                                .when(is_global, |b| b.primary())
+                                .when(!is_global, |b| b.outline())
                                 .label("Global (~/.local/share/rudmes)")
                                 .on_click(move |_, window, _| {
                                     d.write().scope = DataSourceScope::Global;
@@ -606,10 +610,11 @@ pub fn open_connection_dialog(
                         })
                         .child({
                             let d = draft.clone();
+                            let is_ws = state.scope == DataSourceScope::Workspace;
                             Button::new("scope-ws")
                                 .xsmall()
-                                .outline()
-                                .selected(state.scope == DataSourceScope::Workspace)
+                                .when(is_ws, |b| b.primary())
+                                .when(!is_ws, |b| b.outline())
                                 .label("Workspace (.rudmes/)")
                                 .on_click(move |_, window, _| {
                                     d.write().scope = DataSourceScope::Workspace;
@@ -868,8 +873,8 @@ fn tab_btn(
 ) -> Button {
     Button::new(id)
         .xsmall()
-        .ghost()
-        .selected(active)
+        .when(active, |b| b.primary())
+        .when(!active, |b| b.ghost())
         .label(label)
         .on_click(move |_, window, _| {
             draft.write().tab = target;
@@ -928,8 +933,8 @@ fn toggle_row(
         .child(
             Button::new(id)
                 .xsmall()
-                .outline()
-                .selected(active)
+                .when(active, |b| b.primary())
+                .when(!active, |b| b.outline())
                 .label(if active { "ON" } else { "OFF" })
                 .on_click(move |_, window, _| on_toggle(window)),
         )

@@ -1153,10 +1153,7 @@ impl Render for ResultsPanel {
                     .rounded(px(3.0))
                     .items_center()
                     .when(is_active, |d| {
-                        d.bg(tint)
-                            .border_1()
-                            .border_color(ink)
-                            .shadow(brutal_shadow(is_dark, 1.5))
+                        d.bg(theme.background).border_1().border_color(theme.link)
                     })
                     .when(!is_active, |d| d.hover(|s| s.bg(theme.muted)))
                     .child(
@@ -1311,8 +1308,8 @@ impl Render for ResultsPanel {
             .px_2()
             .py_1()
             .gap_1p5()
-            .border_b_2()
-            .border_color(ink)
+            .border_b_1()
+            .border_color(theme.border)
             .bg(theme.tab_bar)
             .items_center()
             .child(
@@ -1324,8 +1321,6 @@ impl Render for ResultsPanel {
                         Button::new("res-refresh-active")
                             .outline()
                             .xsmall()
-                            .border_1()
-                            .border_color(ink)
                             .disabled(!can_refresh || active_refreshing)
                             .icon(Icon::empty().path("icons/refresh-cw.svg"))
                             .label(if active_refreshing {
@@ -1342,8 +1337,6 @@ impl Render for ResultsPanel {
                         Button::new("res-copy-active")
                             .outline()
                             .xsmall()
-                            .border_1()
-                            .border_color(ink)
                             .disabled(!has_selection)
                             .icon(Icon::empty().path("icons/copy.svg"))
                             .label(copy_label)
@@ -1356,8 +1349,6 @@ impl Render for ResultsPanel {
                         Button::new("res-export-active")
                             .outline()
                             .xsmall()
-                            .border_1()
-                            .border_color(ink)
                             .disabled(!can_export)
                             .icon(Icon::empty().path("icons/file-text.svg"))
                             .label("Export")
@@ -1628,8 +1619,8 @@ impl Render for ResultsPanel {
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let surface_alt = theme.muted;
-        let sel_border = theme.primary;
-        let sel_bg = theme.primary.opacity(if is_dark { 0.22 } else { 0.16 });
+        let sel_border = theme.link;
+        let sel_bg = theme.link.opacity(if is_dark { 0.20 } else { 0.14 });
         let selection_snap = self.selection;
 
         let header = h_flex()
@@ -1690,7 +1681,7 @@ impl Render for ResultsPanel {
                             )
                             .item(
                                 PopupMenuItem::new("Copy Column as SQL IN (…)")
-                                    .icon(Icon::empty().path("icons/code.svg"))
+                                    .icon(Icon::empty().path("icons/square-terminal.svg"))
                                     .on_click(move |_, _, cx| {
                                         let _ = w_in.update(cx, |this, cx| {
                                             this.copy_column_sql_in(c_ix, cx);
@@ -1897,7 +1888,7 @@ fn render_result_row(
                         )
                         .item(
                             PopupMenuItem::new("Copy Row as JSON")
-                                .icon(Icon::empty().path("icons/code.svg"))
+                                .icon(Icon::empty().path("icons/square-terminal.svg"))
                                 .on_click(move |_, _, cx| {
                                     let _ = w_json.update(cx, |this, cx| {
                                         this.copy_row_json(r_ix, cx);
@@ -1906,7 +1897,7 @@ fn render_result_row(
                         )
                         .item(
                             PopupMenuItem::new("Copy Column as SQL IN (…)")
-                                .icon(Icon::empty().path("icons/code.svg"))
+                                .icon(Icon::empty().path("icons/square-terminal.svg"))
                                 .on_click(move |_, _, cx| {
                                     let _ = w_in.update(cx, |this, cx| {
                                         this.copy_column_sql_in(c_ix, cx);

@@ -9,9 +9,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::theme::ActiveTheme as _;
-use gpui_component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
-};
+use gpui_component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use rudmes_core::{DataSourceConfig, DataSourceId, EnvironmentTag, ObjectKind};
 use rudmes_io::{
     DumpContentMode, DumpEngine, DumpProgress, SqlDumpOptions, cli_tool_name, detect_cli_binary,
@@ -303,7 +301,6 @@ impl Render for DumpSqlView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_dark = theme.mode.is_dark();
-        let ink = brutal_ink(is_dark);
         let tint = brutal_tint(is_dark);
         let mono = theme.mono_font_family.clone();
         let is_prod = self.config.env_tag.is_production();
@@ -415,24 +412,26 @@ impl Render for DumpSqlView {
                             .text_color(theme.muted_foreground)
                             .child("Dump Engine"),
                     )
-                    .child(
+                    .child({
+                        let is_builtin = self.engine == DumpEngine::BuiltInSql;
                         Button::new("dump-eng-builtin")
                             .xsmall()
-                            .outline()
+                            .when(is_builtin, |b| b.primary())
+                            .when(!is_builtin, |b| b.outline())
                             .disabled(running)
-                            .selected(self.engine == DumpEngine::BuiltInSql)
                             .label("Built-in SQL (No CLI)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.engine = DumpEngine::BuiltInSql;
                                 cx.notify();
-                            })),
-                    )
-                    .child(
+                            }))
+                    })
+                    .child({
+                        let is_cli = self.engine == DumpEngine::NativeCli;
                         Button::new("dump-eng-cli")
                             .xsmall()
-                            .outline()
+                            .when(is_cli, |b| b.primary())
+                            .when(!is_cli, |b| b.outline())
                             .disabled(running || self.cli_name.is_none())
-                            .selected(self.engine == DumpEngine::NativeCli)
                             .label(match (self.cli_name, &self.detected_cli) {
                                 (Some(name), Some(_)) => format!("Native CLI ({name} ✓)"),
                                 (Some(name), None) => format!("Native CLI ({name} not found)"),
@@ -441,8 +440,8 @@ impl Render for DumpSqlView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.engine = DumpEngine::NativeCli;
                                 cx.notify();
-                            })),
-                    ),
+                            }))
+                    }),
             )
             .child(
                 h_flex()
@@ -463,11 +462,12 @@ impl Render for DumpSqlView {
                         ]
                         .into_iter()
                         .map(|m| {
+                            let is_sel = self.mode == m;
                             Button::new(SharedString::from(format!("dump-mode-{m:?}")))
                                 .xsmall()
-                                .outline()
+                                .when(is_sel, |b| b.primary())
+                                .when(!is_sel, |b| b.outline())
                                 .disabled(running)
-                                .selected(self.mode == m)
                                 .label(m.label())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mode = m;
@@ -668,9 +668,9 @@ impl Render for DumpSqlView {
                                     let t_click = tbl.clone();
                                     Button::new(SharedString::from(format!("dump-t-{ix}")))
                                         .xsmall()
-                                        .outline()
+                                        .when(is_sel, |b| b.primary())
+                                        .when(!is_sel, |b| b.outline())
                                         .disabled(running)
-                                        .selected(is_sel)
                                         .label(tbl)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !this.selected_tables.remove(&t_click) {
@@ -688,7 +688,7 @@ impl Render for DumpSqlView {
                     .py_1p5()
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(ink)
+                    .border_color(theme.border)
                     .bg(theme.muted)
                     .font_family(mono.clone())
                     .text_size(px(10.5))
@@ -709,7 +709,7 @@ impl Render for DumpSqlView {
                 } else if prog.done {
                     theme.success
                 } else {
-                    theme.primary
+                    theme.link
                 };
                 let stats_line = format!(
                     "{} • {} • {:.1}s",
@@ -841,9 +841,9 @@ fn option_toggle(
 ) -> Button {
     Button::new(id)
         .xsmall()
-        .outline()
+        .when(selected, |b| b.primary())
+        .when(!selected, |b| b.outline())
         .disabled(disabled)
-        .selected(selected)
         .label(if selected {
             format!("✓ {label}")
         } else {

@@ -156,7 +156,7 @@ pub fn open_import_wizard(
                                             }),
                                     )
                                     .child(div().flex_1().child(col.name.clone()))
-                                    .child(div().text_color(theme.primary).child(col.data_type.clone()))
+                                    .child(div().text_color(theme.link).child(col.data_type.clone()))
                             })),
                     )
                     .child(

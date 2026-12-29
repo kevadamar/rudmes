@@ -605,7 +605,7 @@ impl ExplorerPanel {
                             )
                             .item(
                                 PopupMenuItem::new("Collapse All")
-                                    .icon(Icon::empty().path("icons/chevrons-down-up.svg"))
+                                    .icon(Icon::empty().path("icons/chevrons-up-down.svg"))
                                     .on_click(move |_, _, cx| {
                                         let _ =
                                             w_collapse.update(cx, |this, cx| this.collapse_all(cx));
@@ -770,7 +770,7 @@ impl ExplorerPanel {
                             )
                             .item(
                                 PopupMenuItem::new("Collapse All")
-                                    .icon(Icon::empty().path("icons/chevrons-down-up.svg"))
+                                    .icon(Icon::empty().path("icons/chevrons-up-down.svg"))
                                     .on_click(move |_, _, cx| {
                                         let _ =
                                             w_collapse.update(cx, |this, cx| this.collapse_all(cx));
@@ -840,7 +840,7 @@ impl ExplorerPanel {
                                         .bg(theme.muted)
                                         .text_size(px(9.5))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.primary)
+                                        .text_color(theme.link)
                                         .mr_0p5()
                                         .child("Syncing…"),
                                 )
@@ -940,12 +940,12 @@ impl ExplorerPanel {
                         Icon::empty()
                             .path("icons/layout-dashboard.svg")
                             .xsmall()
-                            .text_color(theme.primary),
+                            .text_color(theme.link),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme.primary)
+                            .text_color(theme.link)
                             .truncate()
                             .child(format!(
                                 "0 of {total_schemas} schemas selected — Click to choose…"
@@ -1064,7 +1064,7 @@ impl ExplorerPanel {
                             )
                             .item(
                                 PopupMenuItem::new("Collapse All")
-                                    .icon(Icon::empty().path("icons/chevrons-down-up.svg"))
+                                    .icon(Icon::empty().path("icons/chevrons-up-down.svg"))
                                     .on_click(move |_, _, cx| {
                                         let _ =
                                             w_collapse.update(cx, |this, cx| this.collapse_all(cx));
@@ -1104,7 +1104,7 @@ impl ExplorerPanel {
                                 .bg(theme.muted)
                                 .text_size(px(9.5))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.primary)
+                                .text_color(theme.link)
                                 .child("Loading…"),
                         )
                     })
@@ -1260,9 +1260,7 @@ impl ExplorerPanel {
                                     )
                                     .item(
                                         PopupMenuItem::new("Modify Table / DDL…")
-                                            .icon(
-                                                Icon::empty().path("icons/sliders-horizontal.svg"),
-                                            )
+                                            .icon(Icon::empty().path("icons/settings.svg"))
                                             .on_click(move |_, window, cx| {
                                                 if let Some(cb) = &cb_mod {
                                                     cb(oid, window, cx);
@@ -1485,8 +1483,8 @@ impl Render for ExplorerPanel {
                     .px_2()
                     .py_1p5()
                     .gap_1p5()
-                    .border_b_2()
-                    .border_color(ink)
+                    .border_b_1()
+                    .border_color(theme.border)
                     .bg(theme.tab_bar)
                     .items_center()
                     .child(
@@ -1498,9 +1496,7 @@ impl Render for ExplorerPanel {
                         Button::new("exp-tb-collapse")
                             .outline()
                             .xsmall()
-                            .border_1()
-                            .border_color(ink)
-                            .icon(Icon::empty().path("icons/chevrons-down-up.svg"))
+                            .icon(Icon::empty().path("icons/chevrons-up-down.svg"))
                             .tooltip("Collapse All")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.collapse_all(cx);

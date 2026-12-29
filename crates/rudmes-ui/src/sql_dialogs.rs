@@ -125,7 +125,7 @@ pub fn open_templates_dialog(
                                     .font_family(mono.clone())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_xs()
-                                    .text_color(theme.primary)
+                                    .text_color(theme.link)
                                     .child(t.trigger.clone()),
                             )
                             .child(

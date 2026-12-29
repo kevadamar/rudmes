@@ -1301,8 +1301,8 @@ impl Render for SqlConsolePanel {
                     .px_2p5()
                     .py_1p5()
                     .gap_1p5()
-                    .border_b_2()
-                    .border_color(brutal_ink(is_dark))
+                    .border_b_1()
+                    .border_color(theme.border)
                     .bg(theme.tab_bar)
                     .items_center()
                     .child(
@@ -1323,8 +1323,6 @@ impl Render for SqlConsolePanel {
                         Button::new(SharedString::from(format!("con-script-{}", self.tab_id)))
                             .outline()
                             .xsmall()
-                            .border_1()
-                            .border_color(brutal_ink(is_dark))
                             .label(script_label)
                             .tooltip("Execute entire SQL script sequentially (⌘⌥↩)")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1750,7 +1748,7 @@ impl Render for SqlConsolePanel {
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.primary)
+                                .text_color(theme.link)
                                 .child(format!("AI ({provider}):")),
                         )
                         .child(
