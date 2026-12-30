@@ -69,6 +69,12 @@ impl SshTunnel {
         self.local_addr
     }
 
+    /// Returns `true` if the underlying SSH session or local forwarding loop has terminated.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self._session.is_closed() || self.forward_task.is_finished()
+    }
+
     /// Opens an SSH tunnel (including optional `ProxyJump` bastion hop).
     pub async fn open(params: SshTunnelParams) -> Result<Self> {
         let ssh_cfg_file = SshConfigFile::load_default();
@@ -93,11 +99,12 @@ impl SshTunnel {
             None => default_known_hosts_path()?,
         };
 
-        let keepalive_interval = if params.config.keepalive_secs > 0 {
-            Some(Duration::from_secs(params.config.keepalive_secs))
+        let keepalive_secs = if params.config.keepalive_secs > 0 {
+            params.config.keepalive_secs
         } else {
-            None
+            30
         };
+        let keepalive_interval = Some(Duration::from_secs(keepalive_secs));
 
         let mut raw_client_cfg = client::Config::default();
         raw_client_cfg.keepalive_interval = keepalive_interval;
