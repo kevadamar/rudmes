@@ -69,7 +69,8 @@ impl DatabaseDriver for MySqlDriver {
                     3306
                 })
                 .prefer_socket(false)
-                .tcp_nodelay(true);
+                .tcp_nodelay(true)
+                .tcp_keepalive(Some(std::time::Duration::from_secs(30)));
             if let Some(constraints) = PoolConstraints::new(0, 2) {
                 opts = opts.pool_opts(PoolOpts::default().with_constraints(constraints));
             }
@@ -197,6 +198,43 @@ impl CancelHandle for MySqlCancelHandle {
     }
 }
 
+struct MySqlInFlightGuard {
+    alive: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl Drop for MySqlInFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            // Async query future was aborted/dropped mid-flight (e.g. Stop / Timeout);
+            // unread packets may remain on the TCP stream, so force a clean reconnect.
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Returns `true` when `err` indicates that the underlying MySQL transport/session
+/// can no longer be reused safely (EOF, TCP reset, `wait_timeout` close, server shutdown,
+/// or out-of-order wire state). Normal SQL syntax/runtime errors return `false`.
+fn is_fatal_mysql_err(err: &mysql_async::Error) -> bool {
+    match err {
+        mysql_async::Error::Io(_) | mysql_async::Error::Other(_) | mysql_async::Error::Url(_) => {
+            true
+        }
+        mysql_async::Error::Driver(d) => !matches!(
+            d,
+            mysql_async::DriverError::FromValue { .. }
+                | mysql_async::DriverError::FromRow { .. }
+                | mysql_async::DriverError::Params(_)
+                | mysql_async::DriverError::MixedParams
+                | mysql_async::DriverError::NestedTransaction
+        ),
+        // 1053 = ER_SERVER_SHUTDOWN, 2006 = CR_SERVER_GONE_ERROR,
+        // 2013 = CR_SERVER_LOST, 4031 = ER_CLIENT_INTERACTION_TIMEOUT
+        mysql_async::Error::Server(s) => matches!(s.code, 1053 | 2006 | 2013 | 4031),
+    }
+}
+
 struct MySqlSession {
     dialect: DialectId,
     pool: Pool,
@@ -238,22 +276,54 @@ impl SessionHandle for MySqlSession {
     async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<QueryResult> {
         let start = Instant::now();
         let mut guard = self.conn.lock().await;
-        let conn = guard
-            .as_mut()
-            .ok_or_else(|| AppError::new(ErrorCode::Connection, "MySQL session closed"))?;
+        if guard.as_ref().is_some_and(Conn::is_disconnected) {
+            *guard = None;
+            self.alive.store(false, Ordering::SeqCst);
+        }
+        let Some(conn) = guard.as_mut() else {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(AppError::new(
+                ErrorCode::Connection,
+                "MySQL connection closed by server",
+            ));
+        };
+
+        let mut in_flight = MySqlInFlightGuard {
+            alive: self.alive.clone(),
+            completed: false,
+        };
 
         // Use the text protocol when no parameters are bound so MySQL accepts
         // DDL, transaction commands, and `SHOW CREATE ...` (avoiding ERROR 1295).
-        if params.is_empty() {
-            let result = conn.query_iter(sql).await.map_err(map_mysql_err)?;
-            collect_mysql_result(result, start).await
+        let raw_res = if params.is_empty() {
+            match conn.query_iter(sql).await {
+                Ok(result) => collect_mysql_result_raw(result, start).await,
+                Err(e) => Err(e),
+            }
         } else {
             let my_params = to_mysql_params(params);
-            let result = conn
-                .exec_iter(sql, my_params)
-                .await
-                .map_err(map_mysql_err)?;
-            collect_mysql_result(result, start).await
+            match conn.exec_iter(sql, my_params).await {
+                Ok(result) => collect_mysql_result_raw(result, start).await,
+                Err(e) => Err(e),
+            }
+        };
+
+        in_flight.completed = true;
+        match raw_res {
+            Ok(qr) => {
+                if conn.is_disconnected() {
+                    *guard = None;
+                    self.alive.store(false, Ordering::SeqCst);
+                }
+                Ok(qr)
+            }
+            Err(e) => {
+                if conn.is_disconnected() || is_fatal_mysql_err(&e) {
+                    *guard = None;
+                    self.alive.store(false, Ordering::SeqCst);
+                }
+                Err(map_mysql_err(e))
+            }
         }
     }
 
@@ -264,20 +334,52 @@ impl SessionHandle for MySqlSession {
         tx: mpsc::Sender<Result<QueryBatch>>,
     ) -> Result<()> {
         let mut guard = self.conn.lock().await;
-        let conn = guard
-            .as_mut()
-            .ok_or_else(|| AppError::new(ErrorCode::Connection, "MySQL session closed"))?;
+        if guard.as_ref().is_some_and(Conn::is_disconnected) {
+            *guard = None;
+            self.alive.store(false, Ordering::SeqCst);
+        }
+        let Some(conn) = guard.as_mut() else {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(AppError::new(
+                ErrorCode::Connection,
+                "MySQL connection closed by server",
+            ));
+        };
 
-        if params.is_empty() {
-            let result = conn.query_iter(sql).await.map_err(map_mysql_err)?;
-            stream_mysql_result(result, tx).await
+        let mut in_flight = MySqlInFlightGuard {
+            alive: self.alive.clone(),
+            completed: false,
+        };
+
+        let raw_res = if params.is_empty() {
+            match conn.query_iter(sql).await {
+                Ok(result) => stream_mysql_result_raw(result, tx).await,
+                Err(e) => Err(e),
+            }
         } else {
             let my_params = to_mysql_params(params);
-            let result = conn
-                .exec_iter(sql, my_params)
-                .await
-                .map_err(map_mysql_err)?;
-            stream_mysql_result(result, tx).await
+            match conn.exec_iter(sql, my_params).await {
+                Ok(result) => stream_mysql_result_raw(result, tx).await,
+                Err(e) => Err(e),
+            }
+        };
+
+        in_flight.completed = true;
+        match raw_res {
+            Ok(()) => {
+                if conn.is_disconnected() {
+                    *guard = None;
+                    self.alive.store(false, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if conn.is_disconnected() || is_fatal_mysql_err(&e) {
+                    *guard = None;
+                    self.alive.store(false, Ordering::SeqCst);
+                }
+                Err(map_mysql_err(e))
+            }
         }
     }
 
@@ -343,13 +445,13 @@ fn extract_mysql_columns<P: mysql_async::prelude::Protocol>(
         .collect()
 }
 
-async fn collect_mysql_result<P: mysql_async::prelude::Protocol>(
+async fn collect_mysql_result_raw<P: mysql_async::prelude::Protocol>(
     mut result: mysql_async::QueryResult<'_, '_, P>,
     start: Instant,
-) -> Result<QueryResult> {
+) -> std::result::Result<QueryResult, mysql_async::Error> {
     let columns = extract_mysql_columns(&result);
     let affected = result.affected_rows();
-    let rows: Vec<Row> = result.collect().await.map_err(map_mysql_err)?;
+    let rows: Vec<Row> = result.collect().await?;
     let decoded: Vec<Vec<SqlValue>> = rows.into_iter().map(decode_mysql_row).collect();
     let no_cols = columns.is_empty();
     Ok(QueryResult {
@@ -360,10 +462,10 @@ async fn collect_mysql_result<P: mysql_async::prelude::Protocol>(
     })
 }
 
-async fn stream_mysql_result<P: mysql_async::prelude::Protocol + Unpin>(
+async fn stream_mysql_result_raw<P: mysql_async::prelude::Protocol + Unpin>(
     mut result: mysql_async::QueryResult<'_, '_, P>,
     tx: mpsc::Sender<Result<QueryBatch>>,
-) -> Result<()> {
+) -> std::result::Result<(), mysql_async::Error> {
     let columns = extract_mysql_columns(&result);
     if columns.is_empty() {
         let affected = result.affected_rows();
@@ -379,10 +481,10 @@ async fn stream_mysql_result<P: mysql_async::prelude::Protocol + Unpin>(
         return Ok(());
     }
     let mut cancelled = false;
-    if let Some(stream) = result.stream::<Row>().await.map_err(map_mysql_err)? {
+    if let Some(stream) = result.stream::<Row>().await? {
         futures_util::pin_mut!(stream);
         let mut chunk = Vec::with_capacity(STREAM_CHUNK_ROWS);
-        while let Some(row) = stream.try_next().await.map_err(map_mysql_err)? {
+        while let Some(row) = stream.try_next().await? {
             chunk.push(decode_mysql_row(row));
             if chunk.len() >= STREAM_CHUNK_ROWS {
                 let batch = QueryBatch {
@@ -1152,4 +1254,50 @@ fn parse_mysql_table_node(tbl: &serde_json::Value) -> ExplainNode {
 fn parse_json_num(v: &serde_json::Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fatal_mysql_error_classification() {
+        assert!(is_fatal_mysql_err(&mysql_async::Error::Driver(
+            mysql_async::DriverError::ConnectionClosed
+        )));
+        assert!(is_fatal_mysql_err(&mysql_async::Error::Driver(
+            mysql_async::DriverError::PacketOutOfOrder
+        )));
+        assert!(is_fatal_mysql_err(&mysql_async::Error::Io(
+            mysql_async::IoError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))
+        )));
+        assert!(is_fatal_mysql_err(&mysql_async::Error::Server(
+            mysql_async::ServerError {
+                code: 4031,
+                message: "The client was disconnected by the server because of inactivity".into(),
+                state: "HY000".into(),
+            }
+        )));
+        assert!(is_fatal_mysql_err(&mysql_async::Error::Server(
+            mysql_async::ServerError {
+                code: 2006,
+                message: "MySQL server has gone away".into(),
+                state: "HY000".into(),
+            }
+        )));
+        // Normal SQL syntax / table errors must NOT mark the TCP connection dead.
+        assert!(!is_fatal_mysql_err(&mysql_async::Error::Server(
+            mysql_async::ServerError {
+                code: 1064,
+                message: "You have an error in your SQL syntax".into(),
+                state: "42000".into(),
+            }
+        )));
+        assert!(!is_fatal_mysql_err(&mysql_async::Error::Driver(
+            mysql_async::DriverError::MixedParams
+        )));
+    }
 }

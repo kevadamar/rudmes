@@ -78,6 +78,10 @@ impl DatabaseDriver for PostgresDriver {
             pg_cfg.dbname(db);
         }
         pg_cfg.application_name("rudmes");
+        pg_cfg.keepalives(true);
+        pg_cfg.keepalives_idle(std::time::Duration::from_secs(30));
+        pg_cfg.keepalives_interval(std::time::Duration::from_secs(10));
+        pg_cfg.keepalives_retries(3);
 
         let tls_params = TlsClientParams {
             mode: ctx.config.tls_mode,
@@ -199,6 +203,15 @@ struct PostgresSession {
     tls_active: bool,
 }
 
+impl PostgresSession {
+    fn map_err_and_track(&self, e: tokio_postgres::Error) -> AppError {
+        if e.is_closed() {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+        map_pg_err(e)
+    }
+}
+
 #[async_trait]
 impl SessionHandle for PostgresSession {
     fn dialect(&self) -> DialectId {
@@ -236,12 +249,22 @@ impl SessionHandle for PostgresSession {
         let client = guard
             .as_ref()
             .ok_or_else(|| AppError::new(ErrorCode::Connection, "PostgreSQL session closed"))?;
+        if client.is_closed() {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(AppError::new(
+                ErrorCode::Connection,
+                "PostgreSQL connection closed by server",
+            ));
+        }
 
         let owned = OwnedPgParams::from_values(params);
         let refs = owned.as_refs();
 
         if is_non_row_command(sql) {
-            let affected = client.execute(sql, &refs).await.map_err(map_pg_err)?;
+            let affected = client
+                .execute(sql, &refs)
+                .await
+                .map_err(|e| self.map_err_and_track(e))?;
             return Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -250,7 +273,10 @@ impl SessionHandle for PostgresSession {
             });
         }
 
-        let rows = client.query(sql, &refs).await.map_err(map_pg_err)?;
+        let rows = client
+            .query(sql, &refs)
+            .await
+            .map_err(|e| self.map_err_and_track(e))?;
         let columns = rows.first().map(extract_columns).unwrap_or_default();
         let decoded: Vec<Vec<SqlValue>> = rows.iter().map(decode_pg_row).collect();
 
@@ -272,12 +298,22 @@ impl SessionHandle for PostgresSession {
         let client = guard
             .as_ref()
             .ok_or_else(|| AppError::new(ErrorCode::Connection, "PostgreSQL session closed"))?;
+        if client.is_closed() {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(AppError::new(
+                ErrorCode::Connection,
+                "PostgreSQL connection closed by server",
+            ));
+        }
 
         let owned = OwnedPgParams::from_values(params);
         let refs = owned.as_refs();
 
         if is_non_row_command(sql) {
-            let affected = client.execute(sql, &refs).await.map_err(map_pg_err)?;
+            let affected = client
+                .execute(sql, &refs)
+                .await
+                .map_err(|e| self.map_err_and_track(e))?;
             let _ = tx
                 .send(Ok(QueryBatch {
                     columns: Vec::new(),
@@ -289,7 +325,10 @@ impl SessionHandle for PostgresSession {
             return Ok(());
         }
 
-        let stmt = client.prepare(sql).await.map_err(map_pg_err)?;
+        let stmt = client
+            .prepare(sql)
+            .await
+            .map_err(|e| self.map_err_and_track(e))?;
         let columns: Vec<ColumnMeta> = stmt
             .columns()
             .iter()
@@ -297,11 +336,18 @@ impl SessionHandle for PostgresSession {
             .map(|(i, c)| ColumnMeta::new(c.name(), c.type_().name(), true, false, (i + 1) as u32))
             .collect();
 
-        let stream = client.query_raw(&stmt, refs).await.map_err(map_pg_err)?;
+        let stream = client
+            .query_raw(&stmt, refs)
+            .await
+            .map_err(|e| self.map_err_and_track(e))?;
         futures_util::pin_mut!(stream);
 
         let mut chunk = Vec::with_capacity(STREAM_CHUNK_ROWS);
-        while let Some(row) = stream.try_next().await.map_err(map_pg_err)? {
+        while let Some(row) = stream
+            .try_next()
+            .await
+            .map_err(|e| self.map_err_and_track(e))?
+        {
             chunk.push(decode_pg_row(&row));
             if chunk.len() >= STREAM_CHUNK_ROWS {
                 let batch = QueryBatch {

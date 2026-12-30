@@ -47,6 +47,7 @@ pub struct ManagedSession {
     tunnel: Option<SshTunnel>,
     state: SessionStateMachine,
     applied_timeout_secs: Option<u64>,
+    active_schema_sql: Option<String>,
     last_used: Instant,
 }
 
@@ -313,32 +314,52 @@ impl ConnectionManager {
         config: &DataSourceConfig,
         host_key_prompt: Option<HostKeyPromptFn>,
     ) -> Result<Arc<dyn SessionHandle>> {
+        let mut stale_handle: Option<Arc<dyn SessionHandle>> = None;
+        let mut stale_tunnel: Option<SshTunnel> = None;
+        let mut preserved_schema_sql: Option<String> = None;
         {
             let mut map = self.sessions.lock();
             if let Some(existing) = map.get_mut(&config.id) {
                 if existing.state.state() == SessionState::Broken {
                     return Err(transaction_broken_error());
                 }
-                if let Some(h) = &existing.handle
+                let tunnel_ok = existing.tunnel.as_ref().is_none_or(|t| !t.is_closed());
+                if tunnel_ok
+                    && let Some(h) = &existing.handle
                     && h.is_alive()
                 {
                     existing.last_used = Instant::now();
                     return Ok(h.clone());
                 }
-                // Dead transport: run state-machine rule before allowing reconnect!
+                // Dead transport or closed SSH tunnel: run state-machine rule before allowing reconnect!
                 if !existing
                     .state
                     .on_connection_lost("underlying transport disconnected")
                 {
                     return Err(transaction_broken_error());
                 }
+                if let Some(dead) = map.remove(&config.id) {
+                    preserved_schema_sql = dead.active_schema_sql;
+                    stale_handle = dead.handle;
+                    stale_tunnel = dead.tunnel;
+                }
             }
+        }
+
+        if let Some(h) = stale_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h.close()).await;
+        }
+        if let Some(t) = stale_tunnel {
+            let _ = tokio::time::timeout(Duration::from_secs(2), t.close()).await;
         }
 
         let (handle, tunnel) = self.open_raw(config, host_key_prompt).await?;
 
         if config.read_only {
             let _ = handle.set_read_only(true).await;
+        }
+        if let Some(ref schema_sql) = preserved_schema_sql {
+            let _ = handle.execute(schema_sql, &[]).await;
         }
 
         let mut next = self.next_id.lock();
@@ -355,6 +376,7 @@ impl ConnectionManager {
             tunnel,
             state: sm,
             applied_timeout_secs: None,
+            active_schema_sql: preserved_schema_sql,
             last_used: Instant::now(),
         };
 
@@ -388,7 +410,8 @@ impl ConnectionManager {
             .sessions
             .lock()
             .get(&config.id)
-            .and_then(|s| s.tunnel.as_ref().map(SshTunnel::local_addr));
+            .and_then(|s| s.tunnel.as_ref().filter(|t| !t.is_closed()))
+            .map(SshTunnel::local_addr);
 
         let (handle, tunnel) = if let Some(addr) = existing_tunnel_addr {
             let password = match &config.secret_key_id {
@@ -460,7 +483,8 @@ impl ConnectionManager {
             .sessions
             .lock()
             .get(&config.id)
-            .and_then(|s| s.tunnel.as_ref().map(SshTunnel::local_addr));
+            .and_then(|s| s.tunnel.as_ref().filter(|t| !t.is_closed()))
+            .map(SshTunnel::local_addr);
 
         let (handle, tunnel) = if let Some(addr) = existing_tunnel_addr {
             let password = match &config.secret_key_id {
@@ -519,7 +543,8 @@ impl ConnectionManager {
             .sessions
             .lock()
             .get(&config.id)
-            .and_then(|s| s.tunnel.as_ref().map(SshTunnel::local_addr));
+            .and_then(|s| s.tunnel.as_ref().filter(|t| !t.is_closed()))
+            .map(SshTunnel::local_addr);
 
         let tunnel = if let Some(addr) = existing_tunnel_addr {
             effective_host = addr.ip().to_string();
@@ -591,7 +616,8 @@ impl ConnectionManager {
         report
     }
 
-    /// Executes SQL with Read-Only guard & transaction-safe disconnect enforcement.
+    /// Executes SQL with Read-Only guard, transaction-safe disconnect enforcement,
+    /// and transparent single-retry reconnect for stale idle Auto-Commit sessions.
     pub async fn execute_sql(
         &self,
         config: &DataSourceConfig,
@@ -609,40 +635,78 @@ impl ConnectionManager {
             ));
         }
 
-        let handle = self.ensure_connected(config, host_key_prompt).await?;
+        for attempt in 0..2 {
+            let handle = self
+                .ensure_connected(config, host_key_prompt.clone())
+                .await?;
 
-        {
-            let mut map = self.sessions.lock();
-            if let Some(s) = map.get_mut(&config.id) {
-                s.state.begin_execute()?;
-                s.last_used = Instant::now();
-            }
-        }
-        let mut guard = ExecuteGuard {
-            sessions: self.sessions.clone(),
-            ds_id: config.id,
-            handle: handle.clone(),
-            completed: false,
-        };
-
-        let result = handle.execute(sql, params).await;
-
-        let mut map = self.sessions.lock();
-        if let Some(s) = map.get_mut(&config.id) {
-            s.last_used = Instant::now();
-            match &result {
-                Ok(_) => s.state.finish_execute(),
-                Err(_) if !handle.is_alive() => {
-                    let _ = s
-                        .state
-                        .on_connection_lost("connection dropped during query");
+            let was_in_tx = {
+                let mut map = self.sessions.lock();
+                if let Some(s) = map.get_mut(&config.id) {
+                    let in_tx = s.state.is_in_transaction();
+                    s.state.begin_execute()?;
+                    s.last_used = Instant::now();
+                    in_tx
+                } else {
+                    false
                 }
-                Err(_) => s.state.finish_execute(),
-            }
-        }
-        guard.completed = true;
+            };
+            let mut guard = ExecuteGuard {
+                sessions: self.sessions.clone(),
+                ds_id: config.id,
+                handle: handle.clone(),
+                completed: false,
+            };
 
-        result
+            let result = handle.execute(sql, params).await;
+
+            let mut should_retry = false;
+            let mut force_tx_broken = false;
+            {
+                let mut map = self.sessions.lock();
+                if let Some(s) = map.get_mut(&config.id) {
+                    s.last_used = Instant::now();
+                    match &result {
+                        Ok(_) => {
+                            s.state.finish_execute();
+                            if let Some(schema_sql) = extract_active_schema_sql(config.dialect, sql)
+                            {
+                                s.active_schema_sql = Some(schema_sql);
+                            }
+                        }
+                        Err(_) if !handle.is_alive() => {
+                            let can_reconnect = s
+                                .state
+                                .on_connection_lost("connection dropped during query");
+                            if !can_reconnect {
+                                force_tx_broken = true;
+                            } else if attempt == 0 && !was_in_tx {
+                                should_retry = true;
+                            }
+                        }
+                        Err(_) => s.state.finish_execute(),
+                    }
+                }
+            }
+            guard.completed = true;
+
+            if force_tx_broken {
+                return Err(transaction_broken_error());
+            }
+            if should_retry {
+                tracing::info!(
+                    ds = %config.name,
+                    "stale auto-commit connection closed by server; reconnecting and retrying query once"
+                );
+                continue;
+            }
+            return result;
+        }
+
+        Err(AppError::new(
+            ErrorCode::Connection,
+            "Connection closed after reconnect attempt",
+        ))
     }
 
     /// Streams SQL results over a bounded channel (`cap = 16`) using the data source's
@@ -661,6 +725,12 @@ impl ConnectionManager {
 
     /// Streams SQL results over a bounded channel (`cap = 16`), applying server-side
     /// execution timeout (`MAX_EXECUTION_TIME` / `statement_timeout`) when changed.
+    ///
+    /// **Stale-Connection Recovery:** If an **Auto-Commit** session fails with a closed
+    /// transport *before* any rows are delivered (e.g. MySQL `wait_timeout` / NAT firewall
+    /// drop / laptop sleep), `ConnectionManager` transparently reconnects once, restores the
+    /// active `USE <db>` / `search_path` and timeout, and retries the statement seamlessly.
+    /// Sessions inside a **Manual Transaction** never silently reconnect (`SessionState::Broken`).
     pub async fn execute_stream_with_timeout(
         &self,
         config: &DataSourceConfig,
@@ -676,52 +746,129 @@ impl ConnectionManager {
                 "Blocked mutating SQL on a Read-Only data source",
             ));
         }
-        let handle = self.ensure_connected(config, host_key_prompt).await?;
+
         let target_timeout =
             timeout_override_secs.unwrap_or_else(|| config.effective_query_timeout_secs());
 
-        let needs_timeout_sync = {
-            let mut map = self.sessions.lock();
-            if let Some(s) = map.get_mut(&config.id) {
-                s.state.begin_execute()?;
-                s.last_used = Instant::now();
-                s.applied_timeout_secs != Some(target_timeout)
-            } else {
-                false
-            }
-        };
-        let mut guard = ExecuteGuard {
-            sessions: self.sessions.clone(),
-            ds_id: config.id,
-            handle: handle.clone(),
-            completed: false,
-        };
+        for attempt in 0..2 {
+            let handle = self
+                .ensure_connected(config, host_key_prompt.clone())
+                .await?;
 
-        if needs_timeout_sync {
-            Self::apply_server_query_timeout(config.dialect, handle.as_ref(), target_timeout).await;
-            if let Some(s) = self.sessions.lock().get_mut(&config.id) {
-                s.applied_timeout_secs = Some(target_timeout);
-            }
-        }
-
-        let result = handle.execute_stream(sql, params, tx).await;
-
-        let mut map = self.sessions.lock();
-        if let Some(s) = map.get_mut(&config.id) {
-            s.last_used = Instant::now();
-            match &result {
-                Ok(()) => s.state.finish_execute(),
-                Err(_) if !handle.is_alive() => {
-                    let _ = s
-                        .state
-                        .on_connection_lost("connection dropped during streaming query");
+            let (was_in_tx, needs_timeout_sync) = {
+                let mut map = self.sessions.lock();
+                if let Some(s) = map.get_mut(&config.id) {
+                    let in_tx = s.state.is_in_transaction();
+                    s.state.begin_execute()?;
+                    s.last_used = Instant::now();
+                    (in_tx, s.applied_timeout_secs != Some(target_timeout))
+                } else {
+                    (false, false)
                 }
-                Err(_) => s.state.finish_execute(),
-            }
-        }
-        guard.completed = true;
+            };
+            let mut guard = ExecuteGuard {
+                sessions: self.sessions.clone(),
+                ds_id: config.id,
+                handle: handle.clone(),
+                completed: false,
+            };
 
-        result
+            if needs_timeout_sync {
+                Self::apply_server_query_timeout(config.dialect, handle.as_ref(), target_timeout)
+                    .await;
+                if !handle.is_alive() {
+                    let can_reconnect = {
+                        let mut map = self.sessions.lock();
+                        map.get_mut(&config.id).is_none_or(|s| {
+                            s.state.on_connection_lost(
+                                "connection dropped while syncing query timeout",
+                            )
+                        })
+                    };
+                    guard.completed = true;
+                    if !can_reconnect {
+                        return Err(transaction_broken_error());
+                    }
+                    if attempt == 0 && !was_in_tx {
+                        tracing::info!(
+                            ds = %config.name,
+                            "stale auto-commit connection detected before query; reconnecting"
+                        );
+                        continue;
+                    }
+                    return Err(AppError::new(
+                        ErrorCode::Connection,
+                        "Connection to the server was closed before executing query",
+                    ));
+                }
+                if let Some(s) = self.sessions.lock().get_mut(&config.id) {
+                    s.applied_timeout_secs = Some(target_timeout);
+                }
+            }
+
+            let sent_any = std::sync::atomic::AtomicBool::new(false);
+            let (inner_tx, mut inner_rx) = tokio::sync::mpsc::channel(16);
+            let tx_fwd = tx.clone();
+            let forward = async {
+                while let Some(item) = inner_rx.recv().await {
+                    sent_any.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if tx_fwd.send(item).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let (result, ()) = tokio::join!(handle.execute_stream(sql, params, inner_tx), forward);
+
+            let mut should_retry = false;
+            let mut force_tx_broken = false;
+            {
+                let mut map = self.sessions.lock();
+                if let Some(s) = map.get_mut(&config.id) {
+                    s.last_used = Instant::now();
+                    match &result {
+                        Ok(()) => {
+                            s.state.finish_execute();
+                            if let Some(schema_sql) = extract_active_schema_sql(config.dialect, sql)
+                            {
+                                s.active_schema_sql = Some(schema_sql);
+                            }
+                        }
+                        Err(_) if !handle.is_alive() => {
+                            let can_reconnect = s
+                                .state
+                                .on_connection_lost("connection dropped during streaming query");
+                            if !can_reconnect {
+                                force_tx_broken = true;
+                            } else if attempt == 0
+                                && !was_in_tx
+                                && !sent_any.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                should_retry = true;
+                            }
+                        }
+                        Err(_) => s.state.finish_execute(),
+                    }
+                }
+            }
+            guard.completed = true;
+
+            if force_tx_broken {
+                return Err(transaction_broken_error());
+            }
+            if should_retry {
+                tracing::info!(
+                    ds = %config.name,
+                    "stale auto-commit connection closed by server; reconnecting and retrying query once"
+                );
+                continue;
+            }
+            return result;
+        }
+
+        Err(AppError::new(
+            ErrorCode::Connection,
+            "Connection closed after reconnect attempt",
+        ))
     }
 
     /// Begins a manual transaction on the data source session.
@@ -969,6 +1116,47 @@ impl ConnectionManager {
     }
 }
 
+/// Extracts a safe session-context switching statement (`USE <db>` on MySQL/MSSQL or
+/// `SET search_path ...` on PostgreSQL) so transparent reconnect on an idle Auto-Commit
+/// connection restores the user's selected database automatically.
+fn extract_active_schema_sql(dialect: DialectId, sql: &str) -> Option<String> {
+    let mut s = sql.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.split_once('\n').map_or("", |(_, after)| after.trim());
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/").map_or("", |(_, after)| after.trim());
+        } else {
+            break;
+        }
+    }
+    let clean = s.trim().trim_end_matches(';').trim();
+    if clean.is_empty() || clean.contains(';') {
+        return None;
+    }
+    let upper = clean.to_ascii_uppercase();
+    match dialect {
+        DialectId::MySql
+        | DialectId::MariaDb
+        | DialectId::TiDb
+        | DialectId::SingleStore
+        | DialectId::MsSql
+            if upper.starts_with("USE ") && clean.split_whitespace().count() == 2 =>
+        {
+            Some(clean.to_string())
+        }
+        DialectId::PostgreSql
+        | DialectId::CockroachDb
+        | DialectId::Greenplum
+        | DialectId::Redshift
+            if upper.starts_with("SET ") && upper.contains("SEARCH_PATH") =>
+        {
+            Some(clean.to_string())
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1001,6 +1189,8 @@ mod tests {
     struct MockSession {
         cancel: Arc<MockCancel>,
         executed: Arc<Mutex<Vec<String>>>,
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        fail_closed_next: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait]
@@ -1017,6 +1207,13 @@ mod tests {
             })
         }
         async fn execute(&self, sql: &str, _params: &[SqlValue]) -> Result<QueryResult> {
+            if self.fail_closed_next.swap(false, Ordering::SeqCst) {
+                self.alive.store(false, Ordering::SeqCst);
+                return Err(AppError::new(
+                    ErrorCode::Connection,
+                    "MySQL error: Input/output error: Driver error: `Connection to the server is closed.'",
+                ));
+            }
             self.executed.lock().push(sql.to_string());
             Ok(QueryResult::default())
         }
@@ -1026,6 +1223,13 @@ mod tests {
             _params: &[SqlValue],
             tx: tokio::sync::mpsc::Sender<Result<QueryBatch>>,
         ) -> Result<()> {
+            if self.fail_closed_next.swap(false, Ordering::SeqCst) {
+                self.alive.store(false, Ordering::SeqCst);
+                return Err(AppError::new(
+                    ErrorCode::Connection,
+                    "MySQL error: Input/output error: Driver error: `Connection to the server is closed.'",
+                ));
+            }
             self.executed.lock().push(sql.to_string());
             let _ = tx
                 .send(Ok(QueryBatch {
@@ -1053,9 +1257,10 @@ mod tests {
             self.cancel.clone()
         }
         fn is_alive(&self) -> bool {
-            true
+            self.alive.load(Ordering::SeqCst)
         }
         async fn close(&self) -> Result<()> {
+            self.alive.store(false, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -1137,6 +1342,8 @@ mod tests {
     struct MockDriver {
         cancel: Arc<MockCancel>,
         executed: Arc<Mutex<Vec<String>>>,
+        connects: Arc<AtomicUsize>,
+        fail_closed_next: Arc<std::sync::atomic::AtomicBool>,
         types: DummyTypes,
         intro: DummyIntro,
         ddl: DummyDdl,
@@ -1148,9 +1355,12 @@ mod tests {
             DialectId::MySql
         }
         async fn connect(&self, _ctx: ConnectContext) -> Result<Arc<dyn SessionHandle>> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
             Ok(Arc::new(MockSession {
                 cancel: self.cancel.clone(),
                 executed: self.executed.clone(),
+                alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                fail_closed_next: self.fail_closed_next.clone(),
             }))
         }
         fn type_system(&self) -> &dyn TypeSystem {
@@ -1180,6 +1390,8 @@ mod tests {
                 force_calls: force.clone(),
             }),
             executed: executed.clone(),
+            connects: Arc::new(AtomicUsize::new(0)),
+            fail_closed_next: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             types: DummyTypes,
             intro: DummyIntro,
             ddl: DummyDdl,
@@ -1225,5 +1437,75 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err.code, ErrorCode::TransactionBroken);
+    }
+
+    #[tokio::test]
+    async fn auto_commit_stale_connection_reconnects_and_restores_use_db_while_manual_tx_breaks() {
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let connects = Arc::new(AtomicUsize::new(0));
+        let fail_closed_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut reg = DriverRegistry::new();
+        reg.register(Arc::new(MockDriver {
+            cancel: Arc::new(MockCancel {
+                soft_calls: Arc::new(AtomicUsize::new(0)),
+                force_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            executed: executed.clone(),
+            connects: connects.clone(),
+            fail_closed_next: fail_closed_next.clone(),
+            types: DummyTypes,
+            intro: DummyIntro,
+            ddl: DummyDdl,
+            explain: DummyExplain,
+        }));
+        let mgr = ConnectionManager::new(Arc::new(reg), Arc::new(InMemorySecretStore::new()));
+        let cfg = DataSourceConfig::new("dev-mysql", DialectId::MySql);
+
+        // 1. User selects database via `USE esb_main_lite;`
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(4);
+        mgr.execute_stream_with_timeout(&cfg, "use esb_main_lite;", &[], Some(60), tx1, None)
+            .await
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        // 2. Remote MySQL closes the idle TCP socket (`wait_timeout` / NAT drop).
+        fail_closed_next.store(true, Ordering::SeqCst);
+
+        // 3. In Auto-Commit mode, next query MUST transparently reconnect, restore `USE esb_main_lite`,
+        //    and succeed without surfacing `Connection to the server is closed.`!
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(4);
+        mgr.execute_stream_with_timeout(&cfg, "SELECT * FROM ms_setting", &[], Some(60), tx2, None)
+            .await
+            .expect("stale auto-commit session should reconnect transparently");
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        {
+            let log = executed.lock();
+            let restored_use = log
+                .iter()
+                .filter(|s| s.eq_ignore_ascii_case("use esb_main_lite"))
+                .count();
+            assert!(
+                restored_use >= 1,
+                "expected active USE database to be restored after reconnect; log={log:?}"
+            );
+            assert!(log.iter().any(|s| s == "SELECT * FROM ms_setting"));
+        }
+
+        // 4. In Manual Transaction mode, a dropped connection MUST NOT auto-reconnect —
+        //    it MUST transition to `SessionState::Broken` and return an error!
+        mgr.begin_transaction(&cfg).await.unwrap();
+        fail_closed_next.store(true, Ordering::SeqCst);
+        let (tx3, _rx3) = tokio::sync::mpsc::channel(4);
+        let res = mgr
+            .execute_stream_with_timeout(&cfg, "SELECT 1", &[], Some(60), tx3, None)
+            .await;
+        assert!(res.is_err(), "manual tx drop must fail loudly");
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            2,
+            "must not silently reconnect in tx"
+        );
+        assert_eq!(mgr.session_state(cfg.id), SessionState::Broken);
     }
 }

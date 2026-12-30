@@ -949,6 +949,26 @@ fn main() -> Result<()> {
     #[cfg(feature = "ai")]
     let copilot_for_quit = copilot_manager.clone();
 
+    // Background idle connection reaper (checks every 60s; never touches active manual
+    // transactions and cancels immediately on graceful shutdown).
+    {
+        let mgr_reaper = manager_for_quit.clone();
+        let _ = bridge_for_quit.spawn_cancellable(move |token| async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // skip immediate tick at startup
+            loop {
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let _ = mgr_reaper.reap_idle_sessions().await;
+                    }
+                }
+            }
+        });
+    }
+
     app.run(move |cx| {
         gpui_component::init(cx);
         cx.bind_keys(default_key_bindings());
