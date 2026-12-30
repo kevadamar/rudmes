@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 DO_BUILD=false
-VERSION="0.1.2"
+VERSION="0.1.3"
 for arg in "$@"; do
   case "${arg}" in
     --build) DO_BUILD=true ;;
